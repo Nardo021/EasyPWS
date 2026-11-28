@@ -138,6 +138,11 @@ function hasText(value: string | null | undefined): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
+/** Parse the evidence contract's UTC timestamp. Invalid or non-UTC values are null. */
+export function trustedUtcMs(value: string | null | undefined): number | null {
+  return parseUtcTimestamp(value);
+}
+
 function parseUtcTimestamp(value: string | null | undefined): number | null {
   if (!hasText(value)) {
     return null;
