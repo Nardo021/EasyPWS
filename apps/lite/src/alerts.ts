@@ -1,5 +1,6 @@
 import type { AlertDeliveryResult, TelegramAlert } from "./alert-types.js";
 import type { Env } from "./catalogue.js";
+import { closeManagementFence, openManagementFence, type ManagementFence } from "./fence.js";
 
 export const DISPATCH_LIMIT = 8;
 const CLAIM_LEASE_MS = 60_000;
@@ -52,21 +53,31 @@ export async function setTelegramAlertsAtEpoch(
   enabled: boolean,
   expectedEpoch: number,
   at: string,
-): Promise<"updated" | "unchanged" | "conflict" | "ambiguous"> {
+  fence?: ManagementFence,
+): Promise<"updated" | "unchanged" | "conflict" | "ambiguous" | "fenced"> {
   const next = enabled ? 1 : 0;
-  const results = await env.DB.batch([
+  const marker = fence ? crypto.randomUUID() : null;
+  const statements = [
     env.DB.prepare(
       `UPDATE owner_alert_preference
        SET enabled = ?, epoch = epoch + 1, updated_at = ?
-       WHERE id = 1 AND epoch = ? AND enabled != ?`,
-    ).bind(next, at, expectedEpoch, next),
+       WHERE id = 1 AND epoch = ? AND enabled != ?${marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : ""}`,
+    ).bind(next, at, expectedEpoch, next, ...(marker ? [marker] : [])),
     env.DB.prepare(
       `UPDATE notification_outbox
        SET status = 'suppressed', updated_at = ?
        WHERE changes() = 1 AND ? = 0 AND status = 'queued'`,
     ).bind(at, next),
-  ]);
-  const writes = results[0]?.meta?.changes;
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && results[0]?.meta?.changes !== 1) {
+    return "fenced";
+  }
+  const writes = results[marker ? 1 : 0]?.meta?.changes;
   if (writes === 1) {
     return "updated";
   }

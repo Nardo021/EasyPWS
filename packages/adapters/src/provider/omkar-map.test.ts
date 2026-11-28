@@ -3,6 +3,7 @@ import {
   COLES_MARRICKVILLE_STORE_ID,
   mapOmkarProduct,
   omkarProductRows,
+  parseColesManagementSku,
   parseColesProductId,
 } from "./omkar-map.js";
 
@@ -61,5 +62,38 @@ describe("omkar map", () => {
     ).toBe("8737163");
     expect(parseColesProductId("https://coles.com.au/product/8737163")).toBe("8737163");
     expect(parseColesProductId("https://example.com/product/8737163")).toBeNull();
+  });
+
+  it("uses one management URL grammar and does not fetch it", () => {
+    const original = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls += 1;
+      throw new Error("management URL was fetched");
+    };
+    try {
+      expect(parseColesManagementSku("https://www.coles.com.au/product/1251527")).toBe("1251527");
+      expect(parseColesManagementSku("https://coles.com.au/product/8150288")).toBe("8150288");
+      expect(parseColesManagementSku("https://www.coles.com.au/product/v-energy-drink-1251527")).toBe("1251527");
+      expect(parseColesManagementSku("https://www.coles.com.au/product/1251527/")).toBe("1251527");
+      expect(parseColesManagementSku("https://www.coles.com.au:443/product/1251527")).toBe("1251527");
+      for (const rejected of [
+        "http://www.coles.com.au/product/1251527",
+        "https://user:pass@www.coles.com.au/product/1251527",
+        "https://www.coles.com.au:8443/product/1251527",
+        "https://evil.coles.com.au/product/1251527",
+        "https://www.coles.com.au/product/1251527?store=584",
+        "https://www.coles.com.au/product/1251527#frag",
+        "javascript:alert(1)",
+        "https://www.coles.com.au/product/0123",
+        "https://www.coles.com.au/browse/1251527",
+      ]) {
+        expect(parseColesManagementSku(rejected), rejected).toBeNull();
+      }
+      expect(parseColesProductId("https://www.coles.com.au/product/1251527?store=584")).toBe("1251527");
+      expect(calls).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
   });
 });

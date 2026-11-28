@@ -310,19 +310,26 @@ function numericSku(value: string): boolean {
   return /^[1-9]\d{0,11}$/.test(value);
 }
 
+// HTTPS Coles product URL only: exact host, no credentials, no non-default port, no query or fragment.
 function colesSku(value: string): boolean {
   let url: URL;
   try {
-    url = new URL(value);
+    url = new URL(value.trim());
   } catch {
     return false;
   }
   const host = url.hostname.toLowerCase();
-  if ((host !== "www.coles.com.au" && host !== "coles.com.au") || url.search !== "" || url.hash !== "") {
+  if (url.protocol !== "https:" || (host !== "www.coles.com.au" && host !== "coles.com.au")) {
     return false;
   }
-  const match = url.pathname.match(/\/product\/(?:.*-)?(\d+)\/?$/);
-  return match?.[1] !== undefined && numericSku(match[1]);
+  if (url.username !== "" || url.password !== "" || (url.port !== "" && url.port !== "443")) {
+    return false;
+  }
+  if (url.search !== "" || url.hash !== "") {
+    return false;
+  }
+  const match = url.pathname.match(/^\/product\/(?:.*-)?([1-9]\d{0,11})\/?$/);
+  return match?.[1] !== undefined;
 }
 
 function validAmount(value: string): boolean {

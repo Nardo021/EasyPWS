@@ -2,6 +2,7 @@ import type { MappedOmkarProduct } from "@easypws/adapters/omkar";
 import { COLES_MARRICKVILLE_STORE_ID } from "@easypws/adapters/omkar";
 import { STORE_NAME, type Env } from "./catalogue.js";
 import { commitWatchedPrice } from "./commit.js";
+import { closeManagementFence, openManagementFence, type ManagementFence } from "./fence.js";
 import { alertText, sydneyDay } from "./monitor.js";
 
 export interface WatchItem {
@@ -413,7 +414,7 @@ export async function setTarget(env: Env, id: string, targetPrice: number): Prom
   return (result.meta.changes ?? 0) > 0;
 }
 
-export type GuardedWrite = "updated" | "unchanged" | "conflict" | "ambiguous";
+export type GuardedWrite = "updated" | "unchanged" | "conflict" | "ambiguous" | "fenced";
 
 function changed(result: { meta?: { changes?: number } } | undefined): number | null {
   const changes = result?.meta?.changes;
@@ -425,14 +426,16 @@ export async function setStatusAtRevision(
   id: string,
   expectedRevision: number,
   status: "active" | "paused",
+  fence?: ManagementFence,
 ): Promise<GuardedWrite> {
   const at = new Date().toISOString();
-  const results = await env.DB.batch([
+  const marker = fence ? crypto.randomUUID() : null;
+  const statements = [
     env.DB.prepare(
       `UPDATE watched_products
        SET monitoring_status = ?, revision = revision + 1
-       WHERE id = ? AND revision = ? AND monitoring_status != ?`,
-    ).bind(status, id, expectedRevision, status),
+       WHERE id = ? AND revision = ? AND monitoring_status != ?${marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : ""}`,
+    ).bind(status, id, expectedRevision, status, ...(marker ? [marker] : [])),
     env.DB.prepare(
       `UPDATE notification_outbox
        SET status = 'suppressed', updated_at = ?
@@ -440,8 +443,16 @@ export async function setStatusAtRevision(
          SELECT id FROM price_transitions WHERE product_id = ?
        )`,
     ).bind(at, status, id),
-  ]);
-  const writes = changed(results[0]);
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
   if (writes === 1) {
     return "updated";
   }
@@ -462,16 +473,26 @@ export async function setTargetAtRevision(
   id: string,
   expectedRevision: number,
   targetPrice: number | null,
+  fence?: ManagementFence,
 ): Promise<GuardedWrite> {
-  const results = await env.DB.batch([
+  const marker = fence ? crypto.randomUUID() : null;
+  const statements = [
     env.DB.prepare(
       `UPDATE watched_products
        SET target_price = ?, revision = revision + 1
        WHERE id = ? AND revision = ?
-         AND target_price IS NOT ?`,
-    ).bind(targetPrice, id, expectedRevision, targetPrice),
-  ]);
-  const writes = changed(results[0]);
+         AND target_price IS NOT ?${marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : ""}`,
+    ).bind(targetPrice, id, expectedRevision, targetPrice, ...(marker ? [marker] : [])),
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
   if (writes === 1) {
     return "updated";
   }
@@ -500,9 +521,16 @@ export function watchedRemovalStatements(
   expectedRevision: number,
   token: string,
   at: string,
+  fence?: ManagementFence,
 ): D1PreparedStatement[] {
-  return [
-    env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision),
+  const marker = fence ? crypto.randomUUID() : null;
+  const deletion = marker
+    ? env.DB.prepare(
+      "DELETE FROM watched_products WHERE id = ? AND revision = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)",
+    ).bind(id, expectedRevision, marker)
+    : env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision);
+  const statements = [
+    deletion,
     env.DB.prepare("INSERT INTO commit_tokens (token) SELECT ? WHERE changes() = 1").bind(token),
     env.DB.prepare(
       `UPDATE notification_outbox
@@ -521,22 +549,30 @@ export function watchedRemovalStatements(
     ).bind(id, token),
     env.DB.prepare("DELETE FROM commit_tokens WHERE token = ?").bind(token),
   ];
+  if (fence && marker) {
+    return [openManagementFence(env, fence, marker), ...statements, closeManagementFence(env, marker)];
+  }
+  return statements;
 }
 
 export async function removeItemAtRevision(
   env: Env,
   id: string,
   expectedRevision: number,
-): Promise<"removed" | "conflict" | "ambiguous"> {
+  fence?: ManagementFence,
+): Promise<"removed" | "conflict" | "ambiguous" | "fenced"> {
   const at = new Date().toISOString();
   const token = crypto.randomUUID();
   let results: D1Result[];
   try {
-    results = await env.DB.batch(watchedRemovalStatements(env, id, expectedRevision, token, at));
+    results = await env.DB.batch(watchedRemovalStatements(env, id, expectedRevision, token, at, fence));
   } catch {
     return "ambiguous";
   }
-  const writes = changed(results[0]);
+  if (fence && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[fence ? 1 : 0]);
   if (writes === 1) {
     return "removed";
   }
@@ -551,50 +587,64 @@ export async function insertWatchedOnly(
   product: MappedOmkarProduct,
   copy: { sourceLabel: string; priceNote: string },
   at: string,
-): Promise<"committed" | "conflict" | "ambiguous"> {
+  fence?: ManagementFence,
+): Promise<"committed" | "conflict" | "ambiguous" | "fenced"> {
   const id = crypto.randomUUID();
   const price = usablePrice(product);
   if (price === null) {
     return "conflict";
   }
-  const results = await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO watched_products (
+  const marker = fence ? crypto.randomUUID() : null;
+  const values = [
+    id,
+    product.retailerProductId,
+    COLES_MARRICKVILLE_STORE_ID,
+    product.name,
+    product.brand,
+    product.size,
+    product.productUrl,
+    product.imageUrl,
+    price,
+    product.regularPrice,
+    product.promotionType,
+    product.promotionKind,
+    product.inStock ? 1 : 0,
+    product.availabilityKnown ? 1 : 0,
+    copy.sourceLabel,
+    copy.priceNote,
+    product.sourceTimestamp,
+    at,
+    at,
+  ];
+  const insertSql = `INSERT INTO watched_products (
         id, retailer_product_id, store_id, name, brand, size, product_url, image_url,
         current_price, regular_price, promotion_type, promotion_kind, in_stock, availability_known,
         source_label, price_note, source_timestamp, retrieved_at, target_price, monitoring_status,
         notification_eligible, created_at, revision
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0)
-      ON CONFLICT(retailer_product_id, store_id) DO NOTHING`,
-    ).bind(
-      id,
-      product.retailerProductId,
-      COLES_MARRICKVILLE_STORE_ID,
-      product.name,
-      product.brand,
-      product.size,
-      product.productUrl,
-      product.imageUrl,
-      price,
-      product.regularPrice,
-      product.promotionType,
-      product.promotionKind,
-      product.inStock ? 1 : 0,
-      product.availabilityKnown ? 1 : 0,
-      copy.sourceLabel,
-      copy.priceNote,
-      product.sourceTimestamp,
-      at,
-      at,
-    ),
+      ) ${marker
+        ? `SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0
+           WHERE EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)
+           ON CONFLICT(retailer_product_id, store_id) DO NOTHING`
+        : `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0)
+           ON CONFLICT(retailer_product_id, store_id) DO NOTHING`}`;
+  const statements = [
+    env.DB.prepare(insertSql).bind(...values, ...(marker ? [marker] : [])),
     env.DB.prepare(
       `INSERT INTO price_observations (product_id, observed_at, price, regular_price, promotion_type)
        SELECT ?, ?, ?, ?, ?
        WHERE changes() = 1
          AND EXISTS (SELECT 1 FROM watched_products WHERE id = ?)`,
     ).bind(id, at, price, product.regularPrice, product.promotionType, id),
-  ]);
-  const writes = changed(results[0]);
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
   if (writes === 1) {
     return "committed";
   }

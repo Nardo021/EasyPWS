@@ -42,6 +42,35 @@ export function parseColesProductId(input: string): string | null {
   return match?.[1] ?? null;
 }
 
+const MANAGEMENT_SKU_PATH = /^\/product\/(?:.*-)?([1-9]\d{0,11})\/?$/;
+
+/**
+ * Coles URL grammar for Telegram management and PriceQuery admission.
+ * HTTPS only. Host is exactly www.coles.com.au or coles.com.au.
+ * Credentials are rejected. The port must be empty or 443.
+ * Query strings and fragments are rejected. Only the numeric SKU is returned.
+ * The supplied URL is not fetched. parseColesProductId stays the wider reader.
+ */
+export function parseColesManagementSku(input: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(input.trim());
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== "https:" || (host !== "www.coles.com.au" && host !== "coles.com.au")) {
+    return null;
+  }
+  if (url.username !== "" || url.password !== "" || (url.port !== "" && url.port !== "443")) {
+    return null;
+  }
+  if (url.search !== "" || url.hash !== "") {
+    return null;
+  }
+  return url.pathname.match(MANAGEMENT_SKU_PATH)?.[1] ?? null;
+}
+
 function recordOf(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;

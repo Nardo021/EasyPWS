@@ -1,5 +1,6 @@
 import { COLES_MARRICKVILLE_STORE_ID } from "@easypws/adapters/omkar";
 import type { Env } from "./catalogue.js";
+import { closeManagementFence, openManagementFence, type ManagementFence } from "./fence.js";
 
 export interface CommitInput {
   productId: string;
@@ -74,7 +75,17 @@ function flag(value: boolean): 0 | 1 {
   return value ? 1 : 0;
 }
 
-export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<"committed" | "stale"> {
+export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<"committed" | "stale">;
+export async function commitWatchedPrice(
+  env: Env,
+  input: CommitInput,
+  fence: ManagementFence,
+): Promise<"committed" | "stale" | "fenced">;
+export async function commitWatchedPrice(
+  env: Env,
+  input: CommitInput,
+  fence?: ManagementFence,
+): Promise<"committed" | "stale" | "fenced"> {
   const previous = input.previousPrice;
   const drop = previous !== null && input.price < previous;
   const crossed = drop
@@ -99,9 +110,11 @@ export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<
   }
   const transitionId = input.observationKey;
   const token = crypto.randomUUID();
+  const marker = fence ? crypto.randomUUID() : null;
+  const fenceSql = marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : "";
   const expectedTarget = input.expectedTarget === undefined ? input.targetPrice : input.expectedTarget;
   const countAttempt = input.countAttempt !== false;
-  const results = await env.DB.batch([
+  const statements = [
     env.DB.prepare(
       `UPDATE watched_products SET
         name = ?, brand = ?, size = ?, product_url = ?, image_url = ?,
@@ -113,7 +126,7 @@ export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<
       WHERE id = ? AND monitoring_status = 'active' AND revision = ?
         AND ((? IS NULL AND current_price IS NULL) OR current_price = ?)
         AND ((? IS NULL AND target_price IS NULL) OR target_price = ?)
-        AND NOT EXISTS (SELECT 1 FROM price_observations WHERE observation_key = ?)`,
+        AND NOT EXISTS (SELECT 1 FROM price_observations WHERE observation_key = ?)${fenceSql}`,
     ).bind(
       input.name,
       input.brand,
@@ -141,6 +154,7 @@ export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<
       expectedTarget,
       expectedTarget,
       input.observationKey,
+      ...(marker ? [marker] : []),
     ),
     env.DB.prepare(
       `INSERT INTO price_observations (
@@ -238,9 +252,18 @@ export async function commitWatchedPrice(env: Env, input: CommitInput): Promise<
         AND NOT EXISTS (SELECT 1 FROM notification_outbox WHERE transition_id = ?)`,
     ).bind(transitionId, input.at, input.at, token, transitionId, transitionId),
     env.DB.prepare("DELETE FROM commit_tokens WHERE token = ?").bind(token),
-  ]);
-  const priceUpdated = (results[0]?.meta?.changes ?? 0) === 1;
-  const observationStored = (results[2]?.meta?.changes ?? 0) === 1;
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && (results[0]?.meta?.changes ?? 0) !== 1) {
+    return "fenced";
+  }
+  const offset = marker ? 1 : 0;
+  const priceUpdated = (results[offset]?.meta?.changes ?? 0) === 1;
+  const observationStored = (results[offset + 2]?.meta?.changes ?? 0) === 1;
   if (priceUpdated && observationStored) {
     return "committed";
   }

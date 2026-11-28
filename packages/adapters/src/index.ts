@@ -37,6 +37,7 @@ export {
   COLES_MARRICKVILLE_STORE_ID,
   mapOmkarProduct,
   omkarProductRows,
+  parseColesManagementSku,
   parseColesProductId,
   type MapOmkarResult,
   type MappedOmkarProduct,

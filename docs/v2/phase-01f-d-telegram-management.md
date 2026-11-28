@@ -23,6 +23,14 @@ Add is insert-only. An existing SKU is not updated, and finding it before confir
 
 Confirmed add and refresh share the existing five uncached Telegram attempts per Sydney day with `/search` and `/price`. Failures and ambiguous attempts stay counted. Cache hits still use none. The monitor's 15 recorded attempts and web manual requests are unchanged.
 
+## R2 execution fence
+
+Claim stores `execution_deadline` as `claimed_at` plus 15 minutes. Sweep still terminalizes a claimed or unfinished unknown intent at that same threshold. Add, refresh, remove, target, pause, resume and alert consent each recheck that exact claimed intent inside the business transaction. A closed or expired claim does not admit a new provider request and does not write. A reservation that was already issued stays reserved: it is not retried and it is not refunded. An already claimed notification is not recalled.
+
+For add and refresh, the observation keeps the provider response time. Source age is assessed again at the write. A source already older than 24 hours is rejected, and a source that crosses 24 hours before the write is rejected as well. The reply says when the source time is within 24 hours, already past 24 hours, or unknown. Freshness stays unknown unless a later phase confirms it. The five-minute future skew remains unknown rather than stale.
+
+`/add` accepts a numeric SKU or one Coles URL. The URL must be HTTPS, the host must be exactly `www.coles.com.au` or `coles.com.au`, and it cannot carry credentials, a non-default port, a query string or a fragment. The path yields only the numeric SKU. The URL is not fetched. Telegram and the price Worker use this same grammar. The wider product-id reader used for provider payloads is unchanged. The stored intent operation must match the payload operation.
+
 ## Callbacks
 
 Inline confirmation is implemented locally. Callback data is at most 64 bytes, and the sender, private chat, and message must match the owner. The update receipt is claimed before the RPC. `answerCallbackQuery` is one attempt and is not retried. The result message keeps the existing one-send rule.

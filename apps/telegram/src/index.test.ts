@@ -434,6 +434,42 @@ test("malformed management text and inaccessible callbacks do not call RPC", asy
   assert.equal(messages.length, 4);
 });
 
+test("Coles management URLs reject credentials, ports, schemes and query strings", async () => {
+  const calls: string[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => {
+      calls.push("query");
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async () => {
+      calls.push("prepare");
+      return { status: "preview", text: "不应出现", token: "abcdefghijklmnopqrstuv" };
+    },
+  };
+  const messages: string[] = [];
+  const send = async ({ text }: { text: string }) => { messages.push(text); };
+  const rejected = [
+    "http://www.coles.com.au/product/1251527",
+    "https://user:pass@www.coles.com.au/product/1251527",
+    "https://www.coles.com.au:8443/product/1251527",
+    "https://evil.coles.com.au/product/1251527",
+    "https://www.coles.com.au/product/1251527?store=584",
+    "https://www.coles.com.au/product/1251527#frag",
+    "javascript:alert(1)",
+    "https://www.coles.com.au/product/0123",
+  ];
+  for (const [index, argument] of rejected.entries()) {
+    await handleTelegramWebhook(request(update(`/add ${argument}`, { id: 980 + index })), bound, send);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(messages.length, rejected.length);
+  assert.match(messages[0] ?? "", /Coles 商品链接/);
+  await handleTelegramWebhook(request(update("/add https://coles.com.au/product/8150288", { id: 990 })), bound, send);
+  await handleTelegramWebhook(request(update("/add https://www.coles.com.au/product/v-energy-1251527/", { id: 991 })), bound, send);
+  assert.deepEqual(calls, ["prepare", "prepare"]);
+});
+
 test("text confirm works without an inline callback", async () => {
   const calls: unknown[] = [];
   const bound = env(new FakeDb());

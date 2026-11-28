@@ -5,8 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { SOURCE_CURRENT_WINDOW_MS } from "@easypws/adapters";
+import { mapOmkarProduct, SOURCE_CURRENT_WINDOW_MS } from "@easypws/adapters";
+import { setTelegramAlerts, setTelegramAlertsAtEpoch } from "./alerts.js";
 import type { Env } from "./catalogue.js";
+import { commitWatchedPrice } from "./commit.js";
 import {
   cancelManagement,
   confirmManagement,
@@ -15,7 +17,13 @@ import {
 } from "./manage.js";
 import { sydneyDay } from "./monitor.js";
 import { runPriceQuery } from "./query.js";
-import { removeItemAtRevision, setTargetAtRevision, watchedRemovalStatements } from "./watch.js";
+import {
+  insertWatchedOnly,
+  removeItemAtRevision,
+  setStatusAtRevision,
+  setTargetAtRevision,
+  watchedRemovalStatements,
+} from "./watch.js";
 
 const require = createRequire(import.meta.url);
 const { getPlatformProxy } = require("wrangler") as {
@@ -210,6 +218,9 @@ test("confirmed add and refresh share the Telegram allowance and fail closed", {
     assert.equal(fetched.calls(), 0);
     const added = await confirmManagement(env, { token: await tokenOf(preview) }, NOW);
     assert.equal(added.status, "ok", added.text);
+    assert.match(added.text, /来源时间在 24 小时内/);
+    assert.match(added.text, /来源新鲜度是未知/);
+    assert.doesNotMatch(added.text, /来源时间未知/);
     assert.equal(fetched.calls(), 1);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox"), 0);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"), 0);
@@ -236,6 +247,8 @@ test("confirmed add and refresh share the Telegram allowance and fail closed", {
     const refreshPreview = await prepareManagement(env, { operation: "refresh", argument: "1251527" }, NOW);
     const refreshed = await confirmManagement(env, { token: await tokenOf(refreshPreview) }, NOW);
     assert.equal(refreshed.status, "ok", refreshed.text);
+    assert.match(refreshed.text, /来源时间在 24 小时内/);
+    assert.match(refreshed.text, /来源新鲜度是未知/);
     assert.equal(fetched.calls(), 2);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM monitor_attempts"), 0);
     const queued = await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'queued'");
@@ -588,7 +601,9 @@ test("R1 guards null targets, deletion, clocks and confirmation bounds", { timeo
     const unknownPreview = await prepareManagement(env, { operation: "add", argument: "304" }, claimAt);
     const unknownSource = await confirmManagement(env, { token: await tokenOf(unknownPreview) }, clock);
     assert.equal(unknownSource.status, "ok", unknownSource.text);
-    assert.match(unknownSource.text, /来源时效是未知/);
+    assert.match(unknownSource.text, /来源时间未知/);
+    assert.match(unknownSource.text, /来源新鲜度是未知/);
+    assert.doesNotMatch(unknownSource.text, /来源时间在 24 小时内/);
     const storedRetrieval = await local.db.prepare(
       "SELECT retrieved_at FROM watched_products WHERE retailer_product_id = '304'",
     ).first<{ retrieved_at: string }>();
@@ -628,7 +643,8 @@ test("R1 guards null targets, deletion, clocks and confirmation bounds", { timeo
     const futurePreview = await prepareManagement(env, { operation: "add", argument: "308" }, claimAt);
     const futureSource = await confirmManagement(env, { token: await tokenOf(futurePreview) }, clock);
     assert.equal(futureSource.status, "ok", futureSource.text);
-    assert.match(futureSource.text, /来源时效是未知/);
+    assert.match(futureSource.text, /来源时间未知/);
+    assert.match(futureSource.text, /来源新鲜度是未知/);
 
     let expiryReads = 0;
     const expiryPreview = await prepareManagement(env, { operation: "target", argument: "300 1.25" }, NOW);
@@ -648,7 +664,10 @@ test("R1 guards null targets, deletion, clocks and confirmation bounds", { timeo
       confirmManagement(env, { token: raceToken }, NOW),
       confirmManagement(env, { token: raceToken }, NOW),
     ]);
-    assert.equal([left, right].filter((item) => item.status === "ok").length, 1);
+    const executed = [left, right].filter((item) => item.text.includes("目标价已更新"));
+    const replayed = [left, right].filter((item) => item.text.includes("已经执行过") || item.text.includes("请先查看"));
+    assert.equal(executed.length, 1);
+    assert.equal(replayed.length, 1);
     const raced = await local.db.prepare(
       "SELECT revision, target_price FROM watched_products WHERE id = ?",
     ).bind(productId).first<{ revision: number; target_price: number }>();
@@ -759,4 +778,495 @@ test("ambiguous confirmation results do not issue a token or repeat a claim", as
   assert.equal(claimed.status, "unknown");
   assert.match(claimed.text, /请先查看/);
   assert.equal(steps.some((sql) => sql.includes("SET target_price")), false);
+});
+
+const ABANDON_WINDOW_MS = 15 * 60 * 1000;
+const REJECTED_URLS = [
+  "http://www.coles.com.au/product/1251527",
+  "https://user:pass@www.coles.com.au/product/1251527",
+  "https://www.coles.com.au:8443/product/1251527",
+  "https://evil.coles.com.au/product/1251527",
+  "https://www.coles.com.au/product/1251527?store=584",
+  "https://www.coles.com.au/product/1251527#frag",
+  "javascript:alert(1)",
+  "https://www.coles.com.au/product/0123",
+];
+
+function wrapDb(
+  db: D1Database,
+  intercept: {
+    afterFirst?: (sql: string) => Promise<void>;
+    afterRun?: (sql: string, result: D1Result) => D1Result | undefined;
+  },
+): D1Database {
+  const inner = new WeakMap<object, D1PreparedStatement>();
+  let firstArmed = true;
+  let runArmed = true;
+  const wrap = (sql: string, statement: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, prop, receiver) {
+        if (prop === "bind") {
+          return (...args: unknown[]) => wrap(sql, target.bind(...(args as never[])));
+        }
+        if (prop === "first") {
+          return async (...args: unknown[]) => {
+            const result = await target.first(...(args as []));
+            if (
+              firstArmed
+              && intercept.afterFirst
+              && sql.includes("FROM telegram_management_intents WHERE token_digest")
+            ) {
+              firstArmed = false;
+              await intercept.afterFirst(sql);
+            }
+            return result;
+          };
+        }
+        if (prop === "run") {
+          return async () => {
+            const result = await target.run();
+            if (runArmed && intercept.afterRun) {
+              const replacement = intercept.afterRun(sql, result);
+              if (replacement) {
+                runArmed = false;
+                return replacement;
+              }
+            }
+            return result;
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    inner.set(proxy, statement);
+    return proxy as D1PreparedStatement;
+  };
+  return {
+    prepare(sql: string) {
+      return wrap(sql, db.prepare(sql));
+    },
+    batch(statements: D1PreparedStatement[]) {
+      return db.batch(statements.map((statement) => inner.get(statement) ?? statement));
+    },
+    exec(sql: string) {
+      return db.exec(sql);
+    },
+  } as D1Database;
+}
+
+async function sha256(value: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(bytes)].map((part) => part.toString(16).padStart(2, "0")).join("");
+}
+
+async function watchProduct(db: D1Database, id: string, sku: string, price = 5.5): Promise<void> {
+  await db.prepare(
+    `INSERT INTO watched_products (
+      id, retailer_product_id, store_id, name, product_url, current_price, promotion_type, promotion_kind,
+      in_stock, availability_known, source_label, price_note, monitoring_status,
+      notification_eligible, created_at, revision
+    ) VALUES (?, ?, '4166', 'Fence', ?, ?, 'none', 'regular', 1, 1, 'Omkar Hosted API', 'note', 'active', 0, ?, 0)`,
+  ).bind(id, sku, `https://www.coles.com.au/product/${sku}`, price, NOW.toISOString()).run();
+  await db.prepare(
+    "INSERT INTO price_observations (product_id, observed_at, price, promotion_type) VALUES (?, ?, ?, 'none')",
+  ).bind(id, NOW.toISOString(), price).run();
+}
+
+async function plantIntent(
+  db: D1Database,
+  digest: string,
+  operation: string,
+  status: string,
+  deadline: string | null,
+): Promise<void> {
+  await db.prepare(
+    `INSERT INTO telegram_management_intents (
+      token_digest, operation, argument_digest, payload, store_id,
+      status, created_at, expires_at, claimed_at, execution_deadline
+    ) VALUES (?, ?, 'digest', '{}', '4166', ?, ?, ?, ?, ?)`,
+  ).bind(
+    digest,
+    operation,
+    status,
+    NOW.toISOString(),
+    new Date(NOW.getTime() + 60_000).toISOString(),
+    NOW.toISOString(),
+    deadline,
+  ).run();
+}
+
+test("R2 rechecks source age at the write and rejects a malformed Coles URL", { timeout: 180000 }, async () => {
+  const local = await localD1("r2-age");
+  const fetched = mockOmkar(milk());
+  try {
+    const env = envOf(local.db);
+    for (const argument of REJECTED_URLS) {
+      const preview = await prepareManagement(env, { operation: "add", argument }, NOW);
+      assert.equal(preview.status, "invalid", argument);
+      assert.equal(preview.token, undefined);
+    }
+    const accepted = await prepareManagement(env, {
+      operation: "add",
+      argument: "https://www.coles.com.au/product/v-energy-1251527/",
+    }, NOW);
+    assert.equal(accepted.status, "preview", accepted.text);
+    assert.equal(fetched.calls(), 0);
+    await cancelManagement(env, { token: await tokenOf(accepted) }, NOW);
+
+    let responded = false;
+    let afterFetch = 0;
+    const writeAt = new Date(NOW.getTime() + 10_000);
+    const source = new Date(NOW.getTime() - SOURCE_CURRENT_WINDOW_MS + 1_000).toISOString();
+    const mocked = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (new URL(raw).hostname.endsWith("rapidapi.com")) {
+        responded = true;
+      }
+      return mocked(input, init);
+    };
+    const clock = () => {
+      if (!responded) {
+        return NOW;
+      }
+      afterFetch += 1;
+      return afterFetch === 1 ? NOW : writeAt;
+    };
+    fetched.use({ ...milk(3.3, source), id: 401 });
+    const addPreview = await prepareManagement(env, { operation: "add", argument: "401" }, NOW);
+    const crossed = await confirmManagement(env, { token: await tokenOf(addPreview) }, clock);
+    assert.equal(crossed.status, "rejected", crossed.text);
+    assert.match(crossed.text, /超过 24 小时/);
+    assert.equal(afterFetch >= 2, true);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '401'"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM price_observations WHERE product_id IN (SELECT id FROM watched_products WHERE retailer_product_id = '401')"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), 1);
+    const callsAfterAdd = fetched.calls();
+    const repeated = await confirmManagement(env, { token: await tokenOf(addPreview) }, NOW);
+    assert.notEqual(repeated.status, "ok");
+    assert.equal(fetched.calls(), callsAfterAdd);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), 1);
+
+    const refreshId = "40240240-2402-4402-8402-402402402402";
+    await watchProduct(local.db, refreshId, "402");
+    responded = false;
+    afterFetch = 0;
+    fetched.use({ ...milk(3.3, source), id: 402 });
+    const refreshPreview = await prepareManagement(env, { operation: "refresh", argument: "402" }, NOW);
+    const refreshCrossed = await confirmManagement(env, { token: await tokenOf(refreshPreview) }, clock);
+    assert.equal(refreshCrossed.status, "rejected", refreshCrossed.text);
+    assert.match(refreshCrossed.text, /超过 24 小时/);
+    const stored = await local.db.prepare(
+      "SELECT current_price, revision FROM watched_products WHERE id = ?",
+    ).bind(refreshId).first<{ current_price: number; revision: number }>();
+    assert.equal(stored?.current_price, 5.5);
+    assert.equal(stored?.revision, 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM price_observations WHERE product_id = ?", refreshId), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), 2);
+    const callsAfterRefresh = fetched.calls();
+    const refreshAgain = await confirmManagement(env, { token: await tokenOf(refreshPreview) }, NOW);
+    assert.notEqual(refreshAgain.status, "ok");
+    assert.equal(fetched.calls(), callsAfterRefresh);
+  } finally {
+    fetched.restore();
+    await local.dispose();
+  }
+});
+
+test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, async () => {
+  const local = await localD1("r2-fence");
+  const fetched = mockOmkar(milk());
+  const env = envOf(local.db);
+  let holdGate: Promise<void> | null = null;
+  let holdEntered: (() => void) | null = null;
+  const mocked = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (holdGate && new URL(raw).hostname.endsWith("rapidapi.com")) {
+      const pending = mocked(input, init);
+      holdEntered?.();
+      await holdGate;
+      return pending;
+    }
+    return mocked(input, init);
+  };
+  const advanced = new Date(NOW.getTime() + ABANDON_WINDOW_MS + 1);
+  let sweepSku = 910000;
+  async function confirmWhileSuspended(token: string) {
+    let release = () => {};
+    holdGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve, reject) => {
+      holdEntered = resolve;
+      setTimeout(() => reject(new Error("provider admission did not start")), 8000);
+    });
+    const pending = confirmManagement(env, { token }, NOW);
+    try {
+      await entered;
+      sweepSku += 1;
+      await prepareManagement(envOf(local.db), { operation: "add", argument: String(sweepSku) }, advanced);
+      release();
+      holdGate = null;
+      return await pending;
+    } catch (error) {
+      release();
+      holdGate = null;
+      throw error;
+    }
+  }
+  try {
+    const addPreview = await prepareManagement(env, { operation: "add", argument: "403" }, NOW);
+    const abandonedAdd = await confirmWhileSuspended(await tokenOf(addPreview));
+    assert.equal(abandonedAdd.status, "unknown", abandonedAdd.text);
+    assert.match(abandonedAdd.text, /请先查看/);
+    assert.doesNotMatch(abandonedAdd.text, /已加入/);
+    assert.equal(fetched.calls(), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '403'"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), 1);
+    const addAgain = await confirmManagement(env, { token: await tokenOf(addPreview) }, NOW);
+    assert.equal(addAgain.status, "unknown");
+    assert.equal(fetched.calls(), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), 1);
+
+    const refreshId = "40440440-4404-4404-8404-404404404404";
+    await watchProduct(local.db, refreshId, "404");
+    const refreshPreview = await prepareManagement(env, { operation: "refresh", argument: "404" }, NOW);
+    const abandonedRefresh = await confirmWhileSuspended(await tokenOf(refreshPreview));
+    assert.equal(abandonedRefresh.status, "unknown", abandonedRefresh.text);
+    assert.doesNotMatch(abandonedRefresh.text, /已刷新/);
+    const refreshed = await local.db.prepare(
+      "SELECT current_price, revision FROM watched_products WHERE id = ?",
+    ).bind(refreshId).first<{ current_price: number; revision: number }>();
+    assert.equal(refreshed?.current_price, 5.5);
+    assert.equal(refreshed?.revision, 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM price_observations WHERE product_id = ?", refreshId), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"), 0);
+    assert.equal(fetched.calls(), 2);
+    const refreshAgain = await confirmManagement(env, { token: await tokenOf(refreshPreview) }, NOW);
+    assert.equal(refreshAgain.status, "unknown");
+    assert.equal(fetched.calls(), 2);
+
+    const targetId = "40540540-5405-4405-8405-405405405405";
+    await watchProduct(local.db, targetId, "405", 4);
+    const targetPreview = await prepareManagement(env, { operation: "target", argument: "405 2.50" }, NOW);
+    const wrapped = wrapDb(local.db, {
+      afterFirst: async () => {
+        sweepSku += 1;
+        await prepareManagement(envOf(local.db), { operation: "add", argument: String(sweepSku) }, advanced);
+      },
+    });
+    const abandonedTarget = await confirmManagement(envOf(wrapped), { token: await tokenOf(targetPreview) }, NOW);
+    assert.equal(abandonedTarget.status, "unknown", abandonedTarget.text);
+    assert.doesNotMatch(abandonedTarget.text, /目标价已更新/);
+    const target = await local.db.prepare(
+      "SELECT target_price, revision FROM watched_products WHERE id = ?",
+    ).bind(targetId).first<{ target_price: number | null; revision: number }>();
+    assert.equal(target?.target_price, null);
+    assert.equal(target?.revision, 0);
+    assert.equal(fetched.calls(), 2);
+
+    const finishId = "40640640-6406-4406-8406-406406406406";
+    await watchProduct(local.db, finishId, "406", 4);
+    const finishPreview = await prepareManagement(env, { operation: "target", argument: "406 1.25" }, NOW);
+    const ambiguousDb = wrapDb(local.db, {
+      afterRun: (sql, result) => {
+        if (sql.includes("SET status = ?") && sql.includes("status = 'claimed'")) {
+          return { ...result, meta: { ...result.meta, changes: 2 } };
+        }
+        return undefined;
+      },
+    });
+    const ambiguous = await confirmManagement(envOf(ambiguousDb), { token: await tokenOf(finishPreview) }, NOW);
+    assert.equal(ambiguous.status, "unknown", ambiguous.text);
+    assert.match(ambiguous.text, /请先查看/);
+    assert.doesNotMatch(ambiguous.text, /没有修改/);
+    const finished = await local.db.prepare(
+      "SELECT target_price, revision FROM watched_products WHERE id = ?",
+    ).bind(finishId).first<{ target_price: number; revision: number }>();
+    assert.equal(finished?.target_price, 1.25);
+    assert.equal(finished?.revision, 1);
+    const replay = await confirmManagement(env, { token: await tokenOf(finishPreview) }, NOW);
+    assert.equal(replay.status, "ok", replay.text);
+    assert.match(replay.text, /已经执行过/);
+    const replayed = await local.db.prepare(
+      "SELECT revision FROM watched_products WHERE id = ?",
+    ).bind(finishId).first<{ revision: number }>();
+    assert.equal(replayed?.revision, 1);
+    assert.equal(fetched.calls(), 2);
+    const replayAgain = await confirmManagement(env, { token: await tokenOf(finishPreview) }, NOW);
+    assert.match(replayAgain.text, /已经执行过/);
+    assert.equal((await local.db.prepare(
+      "SELECT revision FROM watched_products WHERE id = ?",
+    ).bind(finishId).first<{ revision: number }>())?.revision, 1);
+
+    const mismatchId = "40740740-7407-4407-8407-407407407407";
+    await watchProduct(local.db, mismatchId, "407", 4);
+    const mismatchPreview = await prepareManagement(env, { operation: "target", argument: "407 3" }, NOW);
+    await local.db.prepare(
+      "UPDATE telegram_management_intents SET operation = 'remove' WHERE token_digest = ?",
+    ).bind(await sha256(await tokenOf(mismatchPreview))).run();
+    const mismatch = await confirmManagement(env, { token: await tokenOf(mismatchPreview) }, NOW);
+    assert.equal(mismatch.status, "unknown", mismatch.text);
+    assert.match(mismatch.text, /请先查看/);
+    const mismatched = await local.db.prepare(
+      "SELECT target_price, revision FROM watched_products WHERE id = ?",
+    ).bind(mismatchId).first<{ target_price: number | null; revision: number }>();
+    assert.equal(mismatched?.target_price, null);
+    assert.equal(mismatched?.revision, 0);
+    assert.equal(fetched.calls(), 2);
+
+    const guardedId = "40840840-8408-4408-8408-408408408408";
+    await watchProduct(local.db, guardedId, "408", 5.5);
+    await local.db.prepare(
+      `INSERT INTO price_transitions (
+        id, observation_key, product_id, store_id, product_name, product_url,
+        previous_price, price, price_drop, target_crossed, observed_at, created_at
+      ) VALUES ('fence-transition', 'fence-transition', ?, '4166', 'Fence', 'https://www.coles.com.au/product/408',
+        6, 5.5, 1, 0, ?, ?)`,
+    ).bind(guardedId, NOW.toISOString(), NOW.toISOString()).run();
+    await local.db.prepare(
+      `INSERT INTO notification_outbox (transition_id, status, consent_epoch, created_at, updated_at)
+       VALUES ('fence-transition', 'queued', 1, ?, ?)`,
+    ).bind(NOW.toISOString(), NOW.toISOString()).run();
+    const future = new Date(NOW.getTime() + 60_000).toISOString();
+    const closed = { tokenDigest: "closed-intent", operation: "target", now: NOW.toISOString() };
+    await plantIntent(local.db, "closed-intent", "target", "unknown", future);
+    assert.equal(await setTargetAtRevision(env, guardedId, 0, 9, closed), "fenced");
+    assert.equal(await setStatusAtRevision(env, guardedId, 0, "paused", {
+      tokenDigest: "closed-intent",
+      operation: "pause",
+      now: NOW.toISOString(),
+    }), "fenced");
+    assert.equal(await removeItemAtRevision(env, guardedId, 0, {
+      tokenDigest: "closed-intent",
+      operation: "remove",
+      now: NOW.toISOString(),
+    }), "fenced");
+    const mapped = mapOmkarProduct({ ...milk(3.3), id: 450 }, "450", NOW.toISOString());
+    assert.equal(mapped.ok, true);
+    if (mapped.ok) {
+      assert.equal(await insertWatchedOnly(env, mapped.product, {
+        sourceLabel: "Omkar Hosted API",
+        priceNote: "note",
+      }, NOW.toISOString(), {
+        tokenDigest: "closed-intent",
+        operation: "add",
+        now: NOW.toISOString(),
+      }), "fenced");
+    }
+    assert.equal(await commitWatchedPrice(env, {
+      productId: guardedId,
+      storeId: "4166",
+      name: "Fence",
+      brand: null,
+      size: null,
+      productUrl: "https://www.coles.com.au/product/408",
+      imageUrl: null,
+      previousPrice: 5.5,
+      price: 4,
+      regularPrice: 6,
+      promotionType: "none",
+      promotionKind: "regular",
+      inStock: true,
+      availabilityKnown: true,
+      sourceLabel: "Omkar Hosted API",
+      priceNote: "note",
+      sourceTimestamp: NOW.toISOString(),
+      targetPrice: null,
+      expectedRevision: 0,
+      countAttempt: false,
+      live: true,
+      at: NOW.toISOString(),
+      observationKey: "fence-observation",
+      day: "2026-11-28",
+    }, {
+      tokenDigest: "closed-intent",
+      operation: "refresh",
+      now: NOW.toISOString(),
+    }), "fenced");
+    assert.equal(await setTelegramAlertsAtEpoch(env, true, 1, NOW.toISOString(), {
+      tokenDigest: "closed-intent",
+      operation: "alerts",
+      now: NOW.toISOString(),
+    }), "fenced");
+    const guarded = await local.db.prepare(
+      "SELECT monitoring_status, revision, current_price, target_price FROM watched_products WHERE id = ?",
+    ).bind(guardedId).first<{
+      monitoring_status: string;
+      revision: number;
+      current_price: number;
+      target_price: number | null;
+    }>();
+    assert.equal(guarded?.monitoring_status, "active");
+    assert.equal(guarded?.revision, 0);
+    assert.equal(guarded?.current_price, 5.5);
+    assert.equal(guarded?.target_price, null);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '450'"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM price_observations WHERE observation_key = 'fence-observation'"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'queued'"), 1);
+    const consent = await local.db.prepare(
+      "SELECT enabled, epoch FROM owner_alert_preference WHERE id = 1",
+    ).first<{ enabled: number; epoch: number }>();
+    assert.equal(consent?.enabled, 0);
+    assert.equal(consent?.epoch, 1);
+
+    const variantId = "40940940-9409-4409-8409-409409409409";
+    await watchProduct(local.db, variantId, "409", 5);
+    await plantIntent(local.db, "past-deadline", "target", "claimed", new Date(NOW.getTime() - 1000).toISOString());
+    await plantIntent(local.db, "null-deadline", "target", "claimed", null);
+    await plantIntent(local.db, "wrong-operation", "pause", "claimed", future);
+    assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
+      tokenDigest: "past-deadline",
+      operation: "target",
+      now: NOW.toISOString(),
+    }), "fenced");
+    assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
+      tokenDigest: "null-deadline",
+      operation: "target",
+      now: NOW.toISOString(),
+    }), "fenced");
+    assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
+      tokenDigest: "wrong-operation",
+      operation: "target",
+      now: NOW.toISOString(),
+    }), "fenced");
+    assert.equal((await local.db.prepare(
+      "SELECT revision, target_price FROM watched_products WHERE id = ?",
+    ).bind(variantId).first<{ revision: number; target_price: number | null }>())?.revision, 0);
+
+    const openId = "41041041-0410-4410-8410-410410410410";
+    await watchProduct(local.db, openId, "410", 5);
+    await plantIntent(local.db, "open-target", "target", "claimed", future);
+    assert.equal(await setTargetAtRevision(env, openId, 0, 3, {
+      tokenDigest: "open-target",
+      operation: "target",
+      now: NOW.toISOString(),
+    }), "updated");
+    assert.equal((await local.db.prepare(
+      "SELECT target_price, revision FROM watched_products WHERE id = ?",
+    ).bind(openId).first<{ target_price: number; revision: number }>())?.revision, 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM commit_tokens"), 0);
+
+    await setTelegramAlerts(env, true, NOW.toISOString());
+    assert.equal(await setTelegramAlertsAtEpoch(env, false, 2, NOW.toISOString(), {
+      tokenDigest: "closed-intent",
+      operation: "alerts",
+      now: NOW.toISOString(),
+    }), "fenced");
+    const stillOn = await local.db.prepare(
+      "SELECT enabled, epoch FROM owner_alert_preference WHERE id = 1",
+    ).first<{ enabled: number; epoch: number }>();
+    assert.equal(stillOn?.enabled, 1);
+    assert.equal(stillOn?.epoch, 2);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'queued'"), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM commit_tokens"), 0);
+  } finally {
+    fetched.restore();
+    await local.dispose();
+  }
 });
