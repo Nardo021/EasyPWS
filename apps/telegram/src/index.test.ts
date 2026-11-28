@@ -99,6 +99,8 @@ test("owner /help lists read-only queries and the price caveat", async () => {
   assert.match(messages[0] ?? "", /\/deals/);
   assert.match(messages[0] ?? "", /不是 Coles 官方核验价/);
   assert.match(messages[0] ?? "", /不会刷新价格/);
+  assert.match(messages[0] ?? "", /可能向价格源查询一次/);
+  assert.match(messages[0] ?? "", /不会刷新或修改已保存的收藏/);
 });
 
 test("missing webhook header is denied before any database access or message", async () => {
@@ -202,12 +204,20 @@ test("malformed query arguments never call the price binding", async () => {
   const bound = env();
   bound.PRICE_QUERY = { query: async () => { calls += 1; return { status: "ok", text: "AUD 1.00" }; } };
   const messages: string[] = [];
-  for (const [index, text] of ["/search a", "/price abc", "/history", "/search " + "词".repeat(81)].entries()) {
+  for (const [index, text] of [
+    "/search a",
+    "/price abc",
+    "/history",
+    "/search " + "词".repeat(81),
+    "/watchlist extra",
+    "/deals now",
+    "/refresh",
+  ].entries()) {
     const response = await handleTelegramWebhook(request(update(text, { id: 10 + index })), bound,
       async ({ text: sent }) => { messages.push(sent); });
     assert.equal(response.status, 200, text);
   }
-  assert.equal(messages.length, 4);
+  assert.equal(messages.length, 7);
   assert.equal(calls, 0);
   assert.equal(messages.some((message) => message.includes("AUD")), false);
 });

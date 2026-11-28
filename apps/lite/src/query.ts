@@ -1,5 +1,13 @@
-import { parseColesProductId } from "@easypws/adapters/omkar";
-import { COLES_MARRICKVILLE_STORE_ID } from "@easypws/adapters/omkar";
+import {
+  classifyQuote,
+  COLES_MARRICKVILLE_STORE_ID,
+  parseColesProductId,
+  SOURCE_FUTURE_SKEW_MS,
+  trustedUtcMs,
+  type FreshnessVerdict,
+  type SourceAge,
+  type SourceTimestampState,
+} from "@easypws/adapters";
 import {
   detailsReported,
   HttpError,
@@ -133,6 +141,17 @@ function parseInput(value: unknown): QueryInput | PriceQueryReply {
   if (!isRecord(value)) {
     return reply("invalid", "查询参数无法使用。没有请求价格源。");
   }
+  for (const key of Object.keys(value)) {
+    if (key !== "operation" && key !== "argument" && key !== "requestKey") {
+      return reply("invalid", "查询参数无法使用。没有请求价格源。");
+    }
+  }
+  if ("argument" in value && typeof value["argument"] !== "string") {
+    return reply("invalid", "查询参数无法使用。没有请求价格源。");
+  }
+  if ("requestKey" in value && typeof value["requestKey"] !== "string") {
+    return reply("invalid", "查询参数无法使用。没有请求价格源。");
+  }
   const operation = value["operation"];
   if (operation !== "search" && operation !== "price" && operation !== "watchlist"
     && operation !== "history" && operation !== "deals") {
@@ -142,6 +161,9 @@ function parseInput(value: unknown): QueryInput | PriceQueryReply {
   const requestKey = typeof value["requestKey"] === "string" ? value["requestKey"] : "";
   if (argument.length > 80 || requestKey.length > 64) {
     return reply("invalid", "查询参数过长。没有请求价格源。");
+  }
+  if ((operation === "watchlist" || operation === "deals") && argument.length > 0) {
+    return reply("invalid", "这个命令不接受参数。没有请求价格源。");
   }
   return { operation, argument, requestKey };
 }
@@ -162,6 +184,38 @@ function liveArgument(operation: LiveOperation, argument: string): PriceQueryRep
 async function digest(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return [...new Uint8Array(bytes)].map((part) => part.toString(16).padStart(2, "0")).join("");
+}
+
+async function claimIdentity(
+  env: Env,
+  requestKey: string,
+  operation: LiveOperation,
+  argumentDigest: string,
+  now: Date,
+): Promise<"claimed" | "replay" | "mismatch" | "ambiguous"> {
+  const at = now.toISOString();
+  const inserted = await env.DB.prepare(
+    `INSERT INTO telegram_query_identities (request_key, argument_digest, operation, created_at)
+     SELECT ?, ?, ?, ?
+     WHERE NOT EXISTS (SELECT 1 FROM telegram_query_identities WHERE request_key = ?)`,
+  ).bind(requestKey, argumentDigest, operation, at, requestKey).run();
+  const changes = inserted.meta?.changes;
+  if (changes !== 0 && changes !== 1) {
+    return "ambiguous";
+  }
+  if (changes === 1) {
+    return "claimed";
+  }
+  const existing = await env.DB.prepare(
+    "SELECT argument_digest, operation FROM telegram_query_identities WHERE request_key = ?",
+  ).bind(requestKey).first<{ argument_digest: string; operation: string }>();
+  if (!existing) {
+    return "ambiguous";
+  }
+  if (existing.argument_digest === argumentDigest && existing.operation === operation) {
+    return "replay";
+  }
+  return "mismatch";
 }
 
 async function reserve(
@@ -194,28 +248,53 @@ async function reserve(
   return existing ? "replay" : "quota";
 }
 
-async function readCache(env: Env, cacheKey: string, now: Date): Promise<CachedPayload | "expired" | null> {
+function cacheClock(storedAt: string, nowMs: number): "ok" | "expired" | "invalid" {
+  const storedMs = trustedUtcMs(storedAt);
+  if (storedMs === null) {
+    return "invalid";
+  }
+  const age = nowMs - storedMs;
+  if (age < -SOURCE_FUTURE_SKEW_MS) {
+    return "invalid";
+  }
+  if (age > CACHE_TTL_MS) {
+    return "expired";
+  }
+  return "ok";
+}
+
+async function readCache(env: Env, cacheKey: string): Promise<CachedPayload | "expired" | "invalid" | null> {
   const row = await env.DB.prepare(
     "SELECT payload, stored_at FROM telegram_query_cache WHERE cache_key = ?",
   ).bind(cacheKey).first<{ payload: string; stored_at: string }>();
   if (!row) {
     return null;
   }
-  const stored = new Date(row.stored_at);
-  if (Number.isNaN(stored.getTime()) || now.getTime() - stored.getTime() > CACHE_TTL_MS) {
-    return "expired";
+  const clock = cacheClock(row.stored_at, Date.now());
+  if (clock !== "ok") {
+    return clock;
   }
-  return parseCached(row.payload, row.stored_at);
+  return parseCached(row.payload) ?? "invalid";
 }
 
-function parseCached(payload: string, storedAt: string): CachedPayload | null {
+function parseCached(payload: string): CachedPayload | null {
+  if (payload.length === 0 || payload.length > 4000) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload) as unknown;
   } catch {
     return null;
   }
-  if (!isRecord(parsed) || !Array.isArray(parsed["items"])) {
+  if (!isRecord(parsed) || typeof parsed["retrievedAt"] !== "string" || !Array.isArray(parsed["items"])) {
+    return null;
+  }
+  const retrievedMs = trustedUtcMs(parsed["retrievedAt"]);
+  if (retrievedMs === null || Date.now() - retrievedMs < -SOURCE_FUTURE_SKEW_MS) {
+    return null;
+  }
+  if (parsed["items"].length < 1 || parsed["items"].length > SEARCH_LIMIT) {
     return null;
   }
   const items: CachedItem[] = [];
@@ -223,33 +302,40 @@ function parseCached(payload: string, storedAt: string): CachedPayload | null {
     if (!isRecord(item) || typeof item["sku"] !== "string" || typeof item["name"] !== "string") {
       return null;
     }
-    if (typeof item["price"] !== "number" || !Number.isFinite(item["price"])) {
+    if (!/^[1-9]\d{0,11}$/.test(item["sku"]) || item["name"].trim().length === 0 || item["name"].length > 80) {
+      return null;
+    }
+    if (typeof item["price"] !== "number" || !Number.isFinite(item["price"]) || item["price"] < 0) {
       return null;
     }
     const regular = item["regular"];
+    if (regular !== null && (typeof regular !== "number" || !Number.isFinite(regular) || regular < 0)) {
+      return null;
+    }
+    const sourceTimestamp = item["sourceTimestamp"];
+    if (sourceTimestamp !== null && typeof sourceTimestamp !== "string") {
+      return null;
+    }
+    if (typeof sourceTimestamp === "string" && sourceTimestamp.length > 40) {
+      return null;
+    }
     items.push({
       sku: item["sku"],
       name: plain(item["name"], 80),
       price: item["price"],
-      regular: typeof regular === "number" && Number.isFinite(regular) ? regular : null,
-      sourceTimestamp: typeof item["sourceTimestamp"] === "string" ? item["sourceTimestamp"] : null,
+      regular,
+      sourceTimestamp,
     });
-    if (items.length >= SEARCH_LIMIT) {
-      break;
-    }
   }
-  if (items.length === 0) {
-    return null;
-  }
-  return { retrievedAt: storedAt, items };
+  return { retrievedAt: parsed["retrievedAt"], items };
 }
 
 async function writeCache(env: Env, cacheKey: string, payload: CachedPayload, now: Date): Promise<void> {
-  const body = JSON.stringify({ items: payload.items });
+  const body = JSON.stringify({ retrievedAt: payload.retrievedAt, items: payload.items });
   if (body.length > 4000) {
     return;
   }
-  const at = now.toISOString();
+  const at = new Date().toISOString();
   const expiredBefore = new Date(now.getTime() - CACHE_TTL_MS).toISOString();
   await env.DB.batch([
     env.DB.prepare(
@@ -266,10 +352,76 @@ async function writeCache(env: Env, cacheKey: string, payload: CachedPayload, no
   ]);
 }
 
+function sourceStateLabel(state: SourceTimestampState): string {
+  switch (state) {
+    case "present":
+      return "来源时间已记录";
+    case "missing":
+      return "来源时间缺失";
+    case "invalid":
+      return "来源时间无效";
+    default: {
+      const unreachable: never = state;
+      return unreachable;
+    }
+  }
+}
+
+function sourceAgeLabel(age: SourceAge): string {
+  switch (age) {
+    case "current":
+      return "来源时效在 24 小时内";
+    case "old":
+      return "来源时效已超过 24 小时";
+    case "unknown":
+      return "来源时效未知";
+    default: {
+      const unreachable: never = age;
+      return unreachable;
+    }
+  }
+}
+
+function freshnessLabel(freshness: FreshnessVerdict): string {
+  switch (freshness) {
+    case "fresh":
+      return "新鲜度已另行确认";
+    case "stale":
+      return "这是历史报告价，不是当前价格";
+    case "unknown":
+      return "新鲜度未知，不能视为最新价格";
+    default: {
+      const unreachable: never = freshness;
+      return unreachable;
+    }
+  }
+}
+
+function evidenceSentence(item: CachedItem, retrievedAt: string): string {
+  const classified = classifyQuote({
+    id: item.sku,
+    name: item.name,
+    currency: "AUD",
+    price: item.price,
+    isAvailable: true,
+    isOnSpecial: false,
+    retrievedAt,
+    sourceTimestamp: item.sourceTimestamp,
+    assessedAt: retrievedAt,
+  });
+  const source = classified.sourceTimestampState === "present" && item.sourceTimestamp
+    && trustedUtcMs(item.sourceTimestamp) !== null
+    ? `来源时间 ${sydneyStamp(item.sourceTimestamp)}`
+    : sourceStateLabel(classified.sourceTimestampState);
+  return `${source}。${sourceAgeLabel(classified.sourceAge)}。${freshnessLabel(classified.freshness)}。`;
+}
+
 function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean): string {
   const copy = sourceCopy(true);
   const lines = [
-    cached ? "10 分钟内的已验证缓存，本次没有再次请求价格源。" : "本次向价格源请求了 1 次，没有自动重试。",
+    cached
+      ? "本地缓存未超过 10 分钟。这不代表价格源仍然最新。本次没有请求价格源。"
+      : "本次向价格源请求了 1 次，没有自动重试。",
     `门店 ${COLES_MARRICKVILLE_STORE_ID} ${STORE_NAME}`,
     `取回时间 ${sydneyStamp(retrievedAt)}`,
     `来源：${copy.sourceLabel}。${DISCLAIMER}`,
@@ -277,8 +429,8 @@ function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean): 
   for (const item of items.slice(0, SEARCH_LIMIT)) {
     const link = colesLink(item.sku);
     const regular = item.regular !== null && item.regular > item.price ? `，记录原价 ${aud(item.regular)}` : "";
-    const sourceTime = item.sourceTimestamp ? `，来源时间 ${sydneyStamp(item.sourceTimestamp)}` : "";
-    lines.push(`${plain(item.name, 80)}｜SKU ${item.sku}｜${aud(item.price)}${regular}${sourceTime}`);
+    lines.push(`${plain(item.name, 80)}｜SKU ${item.sku}｜${aud(item.price)}${regular}`);
+    lines.push(evidenceSentence(item, retrievedAt));
     if (link) {
       lines.push(link);
     }
@@ -294,7 +446,8 @@ function toCachedItem(product: {
   sourceTimestamp: string | null;
   quoteUse: string;
 }): CachedItem | null {
-  if (product.quoteUse !== "review_only" || typeof product.currentPrice !== "number") {
+  if (product.quoteUse !== "review_only" || typeof product.currentPrice !== "number"
+    || !Number.isFinite(product.currentPrice) || product.currentPrice < 0) {
     return null;
   }
   if (!/^[1-9]\d{0,11}$/.test(product.retailerProductId)) {
@@ -304,7 +457,10 @@ function toCachedItem(product: {
     sku: product.retailerProductId,
     name: plain(product.name, 80),
     price: product.currentPrice,
-    regular: typeof product.regularPrice === "number" ? product.regularPrice : null,
+    regular: typeof product.regularPrice === "number" && Number.isFinite(product.regularPrice)
+      && product.regularPrice >= 0
+      ? product.regularPrice
+      : null,
     sourceTimestamp: product.sourceTimestamp,
   };
 }
@@ -322,12 +478,37 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
   if (mode !== "live") {
     return reply("rejected", "已拒绝示例价格。没有把示例数据当作当前 Coles 价格，也没有把它写入缓存。");
   }
+  const argumentDigest = await digest(`${operation}|${argument}`);
+  let claim: "claimed" | "replay" | "mismatch" | "ambiguous";
+  try {
+    claim = await claimIdentity(env, input.requestKey, operation, argumentDigest, now);
+  } catch {
+    return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
+  }
+  if (claim === "replay") {
+    return reply("rejected", "这条查询已经处理过。没有再次请求价格源，也没有把旧缓存当作新的当前价格。");
+  }
+  if (claim === "mismatch") {
+    return reply("rejected", "这条查询身份和参数不一致，已拒绝。没有请求价格源。");
+  }
+  if (claim === "ambiguous") {
+    return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
+  }
+  if (claim !== "claimed") {
+    const unreachable: never = claim;
+    return unreachable;
+  }
   const cacheKey = await digest(`${operation}|${COLES_MARRICKVILLE_STORE_ID}|${argument}`);
-  const cached = await readCache(env, cacheKey, now);
-  if (cached && cached !== "expired") {
+  const cached = await readCache(env, cacheKey);
+  if (cached && cached !== "expired" && cached !== "invalid") {
     return reply("ok", formatLive(cached.items, cached.retrievedAt, true));
   }
-  const gate = await reserve(env, input.requestKey, operation, now);
+  let gate: "reserved" | "replay" | "quota" | "ambiguous";
+  try {
+    gate = await reserve(env, input.requestKey, operation, now);
+  } catch {
+    return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
+  }
   if (gate === "replay") {
     return reply("rejected", "这条查询已经处理过。没有再次请求价格源，也没有把旧缓存当作新的当前价格。");
   }
@@ -341,10 +522,10 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
     return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
   try {
-    const retrievedAt = now.toISOString();
     const items: CachedItem[] = [];
     if (operation === "search") {
       const products = await searchReported(env, argument);
+      const retrievedAt = new Date().toISOString();
       for (const product of products) {
         const item = toCachedItem(product);
         if (item) {
@@ -354,8 +535,15 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
           break;
         }
       }
+      if (items.length === 0) {
+        return reply("unavailable", "没有可用的商品报价。这次查询已计入今日次数，没有自动重试。");
+      }
+      const payload = { retrievedAt, items };
+      await writeCache(env, cacheKey, payload, now);
+      return reply("ok", formatLive(items, retrievedAt, false));
     } else {
       const loaded = await detailsReported(env, argument);
+      const retrievedAt = new Date().toISOString();
       if (!loaded.live) {
         return reply("rejected", "已拒绝示例价格。没有把示例数据当作当前 Coles 价格。");
       }
@@ -365,13 +553,13 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
       } else if (loaded.product.quoteUse === "unpriced") {
         return reply("unavailable", `SKU ${argument} 没有可用价格。${DISCLAIMER}这次失败或空结果已计入今日查询次数。`);
       }
+      if (items.length === 0) {
+        return reply("unavailable", "没有可用的商品报价。这次查询已计入今日次数，没有自动重试。");
+      }
+      const payload = { retrievedAt, items };
+      await writeCache(env, cacheKey, payload, now);
+      return reply("ok", formatLive(items, retrievedAt, false));
     }
-    if (items.length === 0) {
-      return reply("unavailable", "没有可用的商品报价。这次查询已计入今日次数，没有自动重试。");
-    }
-    const payload = { retrievedAt, items };
-    await writeCache(env, cacheKey, payload, now);
-    return reply("ok", formatLive(items, retrievedAt, false));
   } catch (error) {
     if (error instanceof HttpError) {
       if (error.status === 404) {
@@ -449,8 +637,10 @@ async function history(env: Env, argument: string): Promise<PriceQueryReply> {
   }
   const lines = [
     `${plain(product.name, 80)}｜SKU ${argument}`,
-    "已保存的价格记录。本次没有请求价格源，也没有修改记录。",
-    ...points.map((point) => `${sydneyStamp(point.observed_at)}｜${aud(point.price)}`),
+    `门店 ${COLES_MARRICKVILLE_STORE_ID} ${STORE_NAME}`,
+    `已保存的历史记录。${DISCLAIMER}`,
+    "这些记录没有价格源时间。它们是已保存的观察，不是当前价格。",
+    ...points.map((point) => `记录时间 ${sydneyStamp(point.observed_at)}｜${aud(point.price)}`),
   ];
   return reply("ok", lines.join("\n"));
 }

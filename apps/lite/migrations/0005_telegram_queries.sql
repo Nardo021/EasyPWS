@@ -1,5 +1,14 @@
 -- Local additive tables for Telegram read-only queries.
--- Reservations count failed attempts. Cache stores validated mapped results only.
+-- Identities are claimed before cache or provider work and are not a budget.
+-- Reservations count uncached attempts, including failed ones.
+-- Cache stores validated mapped results only.
+
+CREATE TABLE IF NOT EXISTS telegram_query_identities (
+  request_key TEXT PRIMARY KEY,
+  argument_digest TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS telegram_query_reservations (
   request_key TEXT PRIMARY KEY,

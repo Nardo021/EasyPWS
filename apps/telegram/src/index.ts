@@ -155,7 +155,7 @@ function localCommandReply(command: OwnerCommand): string | null {
     return "EasyPWS 已连接到你的 Telegram 私聊。\n可查询 /search、/price、/watchlist、/history、/deals。\n价格是第三方 API 报告价，不是 Coles 官方核验价。\n查询不会修改收藏、目标价或提醒开关。\n发送 /help 查看用法。";
   }
   if (command.name === "help") {
-    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。";
+    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏，不接受参数\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣，不接受参数\n/search 和 /price 可能向价格源查询一次，但不会刷新或修改已保存的收藏。\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。";
   }
   return null;
 }
@@ -189,6 +189,9 @@ function acceptQueryText(value: unknown): string | null {
 }
 
 async function queryReply(env: TelegramEnv, updateId: number, command: OwnerCommand): Promise<string> {
+  if ((command.name === "watchlist" || command.name === "deals") && command.argument.length > 0) {
+    return "这个命令不接受参数。没有请求价格源，也没有修改收藏。";
+  }
   if (command.name === "search" && (command.argument.length < 2 || command.argument.length > 80)) {
     return "搜索词需要 2 到 80 个字符。没有请求价格源。";
   }

@@ -7,7 +7,7 @@
 
 ## What this phase does
 
-The owner can ask the existing private Telegram webhook for a read-only price or watchlist reply. The commands are `/search`, `/price`, `/watchlist`, `/history`, and `/deals`. `/start` and `/help` list them in Chinese and say that a query does not change the watchlist, a target price, or alert consent.
+The owner can ask the existing private Telegram webhook for a read-only price or watchlist reply. The commands are `/search`, `/price`, `/watchlist`, `/history`, and `/deals`. `/start` and `/help` list them in Chinese. `/search` and `/price` may query the provider once. They do not refresh or modify stored watchlist records, a target price, or alert consent. `/watchlist` and `/deals` reject any argument before the RPC, and the price boundary rejects that input again.
 
 Search accepts 2–80 characters and shows at most five results. Price and history accept one numeric SKU. Watchlist, history, and deals show at most eight stored rows. Replies use AUD, the SKU, store 4166, a Sydney retrieval time, the source label, and a canonical `https://www.coles.com.au/product/<sku>` link when the SKU is numeric. Prices are described as third-party API reports, not independently verified Coles prices.
 
@@ -15,13 +15,15 @@ Telegram calls a named private `PriceQuery` entrypoint on the price Worker throu
 
 An update is claimed before the query RPC. Each claimed update gets one reply attempt. The request key is the SHA-256 of `easypws-query:<operation>:<update id>`. The raw private message and the owner id are not stored in the price database.
 
-## Quota and cache
+## Identity, quota, and cache
 
-Search and price reuse `searchReported`, `detailsReported`, and the existing `provider_calls` ledger. The store is fixed at 4166. An uncached query makes one outbound request and does not retry. A cache hit makes none.
+Search and price reuse `searchReported`, `detailsReported`, and the existing `provider_calls` ledger. The store is fixed at 4166. Fixture mode is rejected before any identity or cache work. A valid live request then claims `telegram_query_identities` with one conditional insert. The stored value is a digest of the operation and normalized argument, not the raw text. `changes = 1` is a new identity. `changes = 0` with the same digest is a replay, including after cache expiry or a Sydney-day rollover, and does not call the provider or present cached text as a new current price. A different digest or operation is rejected. Any other `changes` value, a missing row after `changes = 0`, or a database error fails closed. This claim happens before the cache is read and before any outbound request.
 
-The Telegram allowance is five uncached attempts per Australia/Sydney day. The reservation is one conditional insert: the row is written only when that request key is new and the day still has fewer than five rows. `changes = 1` reserves the attempt. `changes = 0` with an existing key is a replay and does not call the provider or present an old cache as a new price. `changes = 0` without a row means the day is exhausted. Any other `changes` value is ambiguous and also does not call the provider. Failed and rejected live attempts stay reserved. The same key on a later Sydney day is still a replay.
+Only a newly claimed identity continues. A valid cache hit returns the stored payload and does not insert a counted reservation. An uncached request uses the existing conditional reservation: the row is written only when that request key is new and the Sydney day still has fewer than five rows. Cache hits therefore consume zero provider attempts. The maximum remains five counted Telegram provider attempts per Australia/Sydney day. Failed, rejected, and ambiguous attempts stay reserved. A quota denial also leaves the identity, so replaying that key on a later day does not reserve a new attempt.
 
-A successful validated live response is cached for 10 minutes. The cache stores at most 32 rows and drops payloads older than 10 minutes. Expired cache is not shown as a current price. If the daily allowance is exhausted, an expired entry is reported as stale and the old amount is omitted. Fixture mode and a quote for a store other than 4166 are rejected and are not cached.
+The request clock selects the quota day and the identity timestamp. The retrieval time is the wall clock after the provider response is read. The cache `stored_at` is the wall clock when the row is written. Those three are not interchangeable. Source timestamp, source age, and freshness come from the existing evidence contract: a source older than 24 hours is stale and is labeled historical; a missing, invalid, or future source timestamp stays unknown and is not described as fresh. A current source age is not itself freshness. The 10-minute cache TTL is local retention, not upstream freshness. Future or invalid cache clocks and malformed payloads are rejected. A cached SKU must be numeric, the price must be finite and nonnegative, and the payload must stay within the existing bounds. Expired cache is not shown as a current price. If the daily allowance is exhausted, an expired entry is reported as stale and the old amount is omitted. A quote for a store other than 4166 is rejected and is not cached.
+
+`/history` labels the row as a stored third-party report for store 4166 and calls each observation a record time. It does not invent a source timestamp that the history table does not have.
 
 This allowance is not a global provider quota. The automatic monitor still records at most 15 attempts per Sydney day. Web manual requests are unchanged and do not use this reservation table.
 
@@ -40,7 +42,7 @@ Phase 0 and the provider gate remain PARTIAL. A natural Phase 1F-B price-alert d
 Observed on 2026-11-28, Australia/Sydney, before the draft pull request:
 
 - `pnpm install --frozen-lockfile` completed with the lockfile unchanged.
-- `pnpm build`, `pnpm typecheck`, and `pnpm test` passed. Adapter tests: 48. Rules tests: 4. Telegram tests: 35. Lite tests: 17, including the local D1 quota/cache test and the two-worker RPC test. Database and services smokes passed.
+- `pnpm build`, `pnpm typecheck`, and `pnpm test` passed. Adapter tests: 48. Rules tests: 4. Telegram tests: 35. Lite tests: 17, including the local D1 quota/cache test and the two-worker RPC test. Database and services smokes passed. The later R1 correction adds identity, freshness, and command-boundary regressions; its counts are recorded with that commit rather than here.
 - The first `pnpm lint` failed on one unused initializer. After that initializer was removed, `pnpm lint` passed with no problems. The full test command was not repeated after that one-line change.
 - `pnpm --filter @easypws/lite run check:monitor` passed: `externalRequests 0`, `monitorUsedToday 15`. Migration `0005_telegram_queries.sql` was applied only to that local smoke database.
 - `wrangler deploy --dry-run --env production --keep-vars` for the price Worker printed `easypws-telegram#AlertDelivery` and `--dry-run: exiting now`. The Telegram dry-run printed `easypws#PriceQuery` and the same exit line. Neither printed `Current Version ID`. Wrangler was 4.160.1.

@@ -182,23 +182,33 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     assert.match(first.text, /https:\/\/www\.coles\.com\.au\/product\/1251527/);
     assert.equal(fetchMock.calls(), 1);
 
+    const cacheHitKey = await key("milk-2");
     const cached = await runPriceQuery(env, {
       operation: "search",
       argument: " milk ",
-      requestKey: await key("milk-2"),
+      requestKey: cacheHitKey,
     }, new Date(now.getTime() + 60_000));
     assert.match(cached.text, /缓存/);
     assert.match(cached.text, /AUD 3\.30/);
     assert.equal(fetchMock.calls(), 1);
+    assert.equal(await count(local.db, `SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE request_key = '${cacheHitKey}'`), 0);
 
     const replay = await runPriceQuery(env, {
+      operation: "search",
+      argument: "Milk",
+      requestKey: firstKey,
+    }, new Date("2026-11-27T13:30:00.000Z"));
+    assert.match(replay.text, /已经处理过/);
+    assert.equal(replay.text.includes("AUD 3.30"), false);
+    assert.equal(fetchMock.calls(), 1);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = '2026-11-28'"), 0);
+    const altered = await runPriceQuery(env, {
       operation: "search",
       argument: "other",
       requestKey: firstKey,
     }, new Date("2026-11-27T13:30:00.000Z"));
-    assert.match(replay.text, /已经处理过/);
+    assert.match(altered.text, /参数不一致/);
     assert.equal(fetchMock.calls(), 1);
-    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = '2026-11-28'"), 0);
 
     const unpriced = await runPriceQuery(env, {
       operation: "price",
@@ -273,6 +283,11 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     assert.match(listed.text, /没有请求价格源/);
     assert.match(listed.text, /AUD 3\.30/);
     assert.match(past.text, /AUD 3\.30/);
+    assert.match(past.text, /已保存的历史记录/);
+    assert.match(past.text, /4166/);
+    assert.match(past.text, /不是 Coles 官方核验价/);
+    assert.match(past.text, /记录时间/);
+    assert.equal(past.text.includes("来源时间"), false);
     assert.match(deal.text, /记录折扣/);
     assert.match(deal.text, /不是 Coles 官方核验特价/);
     assert.equal(absent.status, "not_found");
@@ -289,6 +304,15 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     await local.db.prepare(
       "UPDATE telegram_query_cache SET stored_at = ? WHERE cache_key IS NOT NULL",
     ).bind("2026-11-27T10:00:00.000Z").run();
+    const cacheReplay = await runPriceQuery(env, {
+      operation: "search",
+      argument: "milk",
+      requestKey: cacheHitKey,
+    }, new Date("2026-11-27T13:30:00.000Z"));
+    assert.match(cacheReplay.text, /已经处理过/);
+    assert.equal(cacheReplay.text.includes("AUD 3.30"), false);
+    assert.equal(fetchMock.calls(), 4);
+    assert.equal(await count(local.db, `SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE request_key = '${cacheHitKey}'`), 0);
     const blocked = await runPriceQuery(env, {
       operation: "search",
       argument: "milk",
@@ -330,6 +354,181 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     }, burstNow);
     assert.equal(pruned.status, "ok");
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_cache"), 32);
+  } finally {
+    fetchMock.restore();
+    await local.dispose();
+  }
+});
+
+test("query replay, freshness and command bounds stay closed on a real local D1", { timeout: 180000 }, async () => {
+  const local = await localD1("replay");
+  const fetchMock = mockOmkar((url) => {
+    const query = url.searchParams.get("query") ?? "";
+    const product = { ...MILK, link: "https://www.coles.com.au/product/1251527" };
+    if (query === "old") {
+      return { status: 200, body: { products: [{ ...product, name: "Old Milk", last_updated: "2010-01-01T00:00:00Z" }] } };
+    }
+    if (query === "missing") {
+      const rest: Record<string, unknown> = { ...product, name: "Missing Milk" };
+      delete rest["last_updated"];
+      return { status: 200, body: { products: [rest] } };
+    }
+    if (query === "broken") {
+      return { status: 200, body: { products: [{ ...product, name: "Broken Milk", last_updated: "soon" }] } };
+    }
+    if (query === "future") {
+      return { status: 200, body: { products: [{ ...product, name: "Future Milk", last_updated: "2099-01-01T00:00:00Z" }] } };
+    }
+    return { status: 200, body: { products: [product] } };
+  });
+  try {
+    const env = envOf(local.db);
+    const malformed = [
+      { operation: "watchlist", argument: "junk", requestKey: await key("watch-junk") },
+      { operation: "deals", argument: "now", requestKey: await key("deals-now") },
+      { operation: "refresh", requestKey: await key("refresh") },
+      { operation: "search", argument: 12, requestKey: await key("typed") },
+      { operation: "search", argument: "milk", requestKey: await key("extra"), raw: true },
+    ] as const;
+    for (const input of malformed) {
+      const value = input.operation === "search" && "raw" in input
+        ? { operation: "search", argument: "milk", requestKey: input.requestKey, raw: true }
+        : input;
+      const result = await runPriceQuery(env, value, new Date("2026-11-27T12:30:00.000Z"));
+      assert.equal(result.status, "invalid", input.operation);
+      assert.equal(result.text.includes("AUD"), false);
+    }
+    assert.equal(fetchMock.calls(), 0);
+
+    const now = new Date("2026-11-27T12:30:00.000Z");
+    const old = await runPriceQuery(env, { operation: "search", argument: "old", requestKey: await key("old") }, now);
+    assert.match(old.text, /已超过 24 小时/);
+    assert.match(old.text, /历史报告价/);
+    assert.match(old.text, /不是当前价格/);
+    const missing = await runPriceQuery(env, { operation: "search", argument: "missing", requestKey: await key("missing") }, now);
+    assert.match(missing.text, /来源时间缺失/);
+    assert.match(missing.text, /新鲜度未知，不能视为最新价格/);
+    assert.equal(missing.text.includes("历史报告价"), false);
+    const broken = await runPriceQuery(env, { operation: "search", argument: "broken", requestKey: await key("broken") }, now);
+    assert.match(broken.text, /来源时间无效/);
+    assert.match(broken.text, /新鲜度未知/);
+    const future = await runPriceQuery(env, { operation: "search", argument: "future", requestKey: await key("future") }, now);
+    assert.match(future.text, /来源时效未知/);
+    assert.match(future.text, /新鲜度未知/);
+    assert.equal(future.text.includes("24 小时内"), false);
+    assert.equal(future.text.includes("历史报告价"), false);
+    assert.equal(fetchMock.calls(), 4);
+
+    const clock = new Date("2020-01-01T00:00:00.000Z");
+    const separated = await runPriceQuery(env, {
+      operation: "search",
+      argument: "milk",
+      requestKey: await key("clock"),
+    }, clock);
+    assert.equal(separated.status, "ok");
+    assert.equal(separated.text.includes("2020-01-01"), false);
+    const reservation = await local.db.prepare(
+      "SELECT sydney_day, created_at FROM telegram_query_reservations WHERE request_key = ?",
+    ).bind(await key("clock")).first<{ sydney_day: string; created_at: string }>();
+    assert.equal(reservation?.sydney_day, "2020-01-01");
+    assert.equal(reservation?.created_at, clock.toISOString());
+    const stored = await local.db.prepare(
+      "SELECT payload, stored_at FROM telegram_query_cache ORDER BY stored_at DESC LIMIT 1",
+    ).first<{ payload: string; stored_at: string }>();
+    assert.equal(stored?.stored_at.startsWith("2020-01-01"), false);
+    assert.equal(stored?.payload.includes("2020-01-01"), false);
+    const identity = await local.db.prepare(
+      "SELECT argument_digest, operation FROM telegram_query_identities WHERE request_key = ?",
+    ).bind(await key("clock")).first<{ argument_digest: string; operation: string }>();
+    assert.match(identity?.argument_digest ?? "", /^[0-9a-f]{64}$/);
+    assert.equal((identity?.argument_digest ?? "").includes("milk"), false);
+    assert.equal(identity?.operation, "search");
+
+    for (let index = 0; index < TELEGRAM_QUERY_BUDGET; index += 1) {
+      await local.db.prepare(
+        "INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at) VALUES (?, '2026-11-27', 'search', ?)",
+      ).bind(await key(`quota-pad-${index}`), now.toISOString()).run();
+    }
+    const deniedKey = await key("quota-denied");
+    const denied = await runPriceQuery(env, {
+      operation: "search",
+      argument: "quota milk",
+      requestKey: deniedKey,
+    }, now);
+    assert.equal(denied.status, "quota");
+    assert.equal(fetchMock.calls(), 5);
+    const deniedAgain = await runPriceQuery(env, {
+      operation: "search",
+      argument: "quota milk",
+      requestKey: deniedKey,
+    }, new Date("2026-11-28T13:30:00.000Z"));
+    assert.match(deniedAgain.text, /已经处理过/);
+    assert.equal(fetchMock.calls(), 5);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE request_key = ?", deniedKey), 0);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = '2026-11-29'"), 0);
+
+    const beforePoison = fetchMock.calls();
+    await local.db.prepare(
+      "INSERT INTO telegram_query_cache (cache_key, payload, stored_at) VALUES (?, ?, ?)",
+    ).bind(
+      await key("search|4166|poison"),
+      JSON.stringify({
+        retrievedAt: new Date().toISOString(),
+        items: [{ sku: "1251527", name: "Poison", price: 77.77, regular: null, sourceTimestamp: null }],
+      }),
+      "2099-01-01T00:00:00.000Z",
+    ).run();
+    const poisoned = await runPriceQuery(env, {
+      operation: "search",
+      argument: "poison",
+      requestKey: await key("poison-cache"),
+    }, new Date("2026-11-28T02:00:00.000Z"));
+    assert.equal(poisoned.text.includes("77.77"), false);
+    assert.equal(fetchMock.calls(), beforePoison + 1);
+    await local.db.prepare(
+      "INSERT INTO telegram_query_cache (cache_key, payload, stored_at) VALUES (?, ?, ?)",
+    ).bind(
+      await key("search|4166|bad payload"),
+      JSON.stringify({ items: [{ sku: "nope", name: "Bad", price: -5, regular: null, sourceTimestamp: null }] }),
+      new Date().toISOString(),
+    ).run();
+    const rejectedPayload = await runPriceQuery(env, {
+      operation: "search",
+      argument: "bad payload",
+      requestKey: await key("bad-cache"),
+    }, new Date("2026-11-28T02:10:00.000Z"));
+    assert.equal(rejectedPayload.text.includes("nope"), false);
+    assert.equal(rejectedPayload.text.includes("-5"), false);
+    assert.equal(fetchMock.calls(), beforePoison + 2);
+
+    const flaky = {
+      prepare(sql: string) {
+        const statement = local.db.prepare(sql);
+        if (!sql.includes("INSERT INTO telegram_query_identities")) {
+          return statement;
+        }
+        return {
+          bind(...values: unknown[]) {
+            const bound = statement.bind(...values);
+            return {
+              async run() {
+                await bound.run();
+                return { meta: { changes: 3 } };
+              },
+            };
+          },
+        };
+      },
+    } as unknown as D1Database;
+    const before = fetchMock.calls();
+    const uncertain = await runPriceQuery(envOf(flaky), {
+      operation: "search",
+      argument: "uncertain",
+      requestKey: await key("uncertain"),
+    }, now);
+    assert.equal(uncertain.status, "provider_error");
+    assert.equal(uncertain.text.includes("AUD"), false);
+    assert.equal(fetchMock.calls(), before);
   } finally {
     fetchMock.restore();
     await local.dispose();

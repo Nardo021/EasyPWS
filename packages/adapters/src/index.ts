@@ -5,6 +5,8 @@ export {
   assessListingPage,
   classifyQuote,
   compareStoreQuotes,
+  SOURCE_FUTURE_SKEW_MS,
+  trustedUtcMs,
 } from "./evidence/contract.js";
 export type {
   AvailabilityVerdict,
