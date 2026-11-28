@@ -374,7 +374,7 @@ test("management previews and malformed callbacks do not commit", async () => {
     callback_query: {
       id: "cb-bad",
       from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
-      message: { message_id: 4, chat: { id: Number(OWNER_ID), type: "private" } },
+      message: { message_id: 4, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
       data: "drop",
     },
   }), bound, async ({ text }) => { messages.push(text); }, async (callbackId) => { acks.push(callbackId); });
@@ -383,16 +383,55 @@ test("management previews and malformed callbacks do not commit", async () => {
     callback_query: {
       id: "cb-add",
       from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
-      message: { message_id: 5, chat: { id: Number(OWNER_ID), type: "private" } },
+      message: { message_id: 5, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
       data: "a:1251527",
     },
   }), bound, async ({ text }) => { messages.push(text); }, async () => { throw new Error("ack failed"); });
-  assert.deepEqual(calls.map((call) => call.method), ["status", "prepare"]);
-  assert.equal(calls.some((call) => call.method === "query" || call.method === "confirm"), false);
+  assert.deepEqual(calls.map((call) => call.method), ["status"]);
+  assert.equal(calls.some((call) => call.method === "query" || call.method === "confirm" || call.method === "prepare"), false);
   assert.match(messages[0] ?? "", /没有请求价格源/);
   assert.match(messages[4] ?? "", /按钮无法使用/);
-  assert.match(messages[5] ?? "", /确认前不会请求价格源/);
+  assert.match(messages[5] ?? "", /加入按钮已停用/);
   assert.deepEqual(acks, ["cb-bad"]);
+});
+
+test("malformed management text and inaccessible callbacks do not call RPC", async () => {
+  const calls: string[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => {
+      calls.push("query");
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async () => {
+      calls.push("prepare");
+      return { status: "preview", text: "不应出现" };
+    },
+    confirm: async () => {
+      calls.push("confirm");
+      return { status: "ok", text: "不应出现" };
+    },
+  };
+  const messages: string[] = [];
+  const send = async ({ text }: { text: string }) => { messages.push(text); };
+  await handleTelegramWebhook(request(update("/pause abc", { id: 910 })), bound, send);
+  await handleTelegramWebhook(request(update("/target 1251527 soon", { id: 911 })), bound, send);
+  await handleTelegramWebhook(request(update("/remove https://www.coles.com.au/product/1251527", { id: 912 })), bound, send);
+  await handleTelegramWebhook(request(update("/add https://www.coles.com.au/product/1251527", { id: 913 })), bound, send);
+  await handleTelegramWebhook(request({
+    update_id: 914,
+    callback_query: {
+      id: "cb-old",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 9, date: 0, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "c:abcdefghijklmnopqrstuv",
+    },
+  }), bound, send);
+  assert.deepEqual(calls, ["prepare"]);
+  assert.match(messages[0] ?? "", /数字 SKU/);
+  assert.match(messages[1] ?? "", /target/);
+  assert.match(messages[2] ?? "", /数字 SKU/);
+  assert.equal(messages.length, 4);
 });
 
 test("text confirm works without an inline callback", async () => {
@@ -432,7 +471,7 @@ test("a stranger callback is ignored before any management call", async () => {
     callback_query: {
       id: "cb-stranger",
       from: { id: 999, is_bot: false, first_name: "Other" },
-      message: { message_id: 6, chat: { id: Number(OWNER_ID), type: "private" } },
+      message: { message_id: 6, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
       data: "c:abcdefghijklmnopqrstuv",
     },
   }), bound, async () => { sent = true; });

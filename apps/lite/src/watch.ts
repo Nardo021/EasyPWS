@@ -468,8 +468,8 @@ export async function setTargetAtRevision(
       `UPDATE watched_products
        SET target_price = ?, revision = revision + 1
        WHERE id = ? AND revision = ?
-         AND NOT ((? IS NULL AND target_price IS NULL) OR target_price = ?)`,
-    ).bind(targetPrice, id, expectedRevision, targetPrice, targetPrice),
+         AND target_price IS NOT ?`,
+    ).bind(targetPrice, id, expectedRevision, targetPrice),
   ]);
   const writes = changed(results[0]);
   if (writes === 1) {
@@ -494,24 +494,48 @@ function sameTarget(stored: number | null, next: number | null): boolean {
   return stored === next;
 }
 
+export function watchedRemovalStatements(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  token: string,
+  at: string,
+): D1PreparedStatement[] {
+  return [
+    env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision),
+    env.DB.prepare("INSERT INTO commit_tokens (token) SELECT ? WHERE changes() = 1").bind(token),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE status = 'queued'
+         AND transition_id IN (SELECT id FROM price_transitions WHERE product_id = ?)
+         AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(at, id, token),
+    env.DB.prepare(
+      `DELETE FROM price_observations
+       WHERE product_id = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(id, token),
+    env.DB.prepare(
+      `DELETE FROM alert_events
+       WHERE product_id = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(id, token),
+    env.DB.prepare("DELETE FROM commit_tokens WHERE token = ?").bind(token),
+  ];
+}
+
 export async function removeItemAtRevision(
   env: Env,
   id: string,
   expectedRevision: number,
 ): Promise<"removed" | "conflict" | "ambiguous"> {
   const at = new Date().toISOString();
-  const results = await env.DB.batch([
-    env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision),
-    env.DB.prepare(
-      `UPDATE notification_outbox
-       SET status = 'suppressed', updated_at = ?
-       WHERE changes() = 1 AND status = 'queued' AND transition_id IN (
-         SELECT id FROM price_transitions WHERE product_id = ?
-       )`,
-    ).bind(at, id),
-    env.DB.prepare("DELETE FROM price_observations WHERE changes() = 1 AND product_id = ?").bind(id),
-    env.DB.prepare("DELETE FROM alert_events WHERE changes() = 1 AND product_id = ?").bind(id),
-  ]);
+  const token = crypto.randomUUID();
+  let results: D1Result[];
+  try {
+    results = await env.DB.batch(watchedRemovalStatements(env, id, expectedRevision, token, at));
+  } catch {
+    return "ambiguous";
+  }
   const writes = changed(results[0]);
   if (writes === 1) {
     return "removed";

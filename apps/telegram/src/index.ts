@@ -181,7 +181,7 @@ function localCommandReply(command: OwnerCommand): string | null {
     return "EasyPWS 已连接到你的 Telegram 私聊。\n可查询 /search、/price、/watchlist、/history、/deals。\n管理收藏或提醒前会先给出预览，需要 /confirm 才会修改。\n价格是第三方 API 报告价，不是 Coles 官方核验价。\n查询不会修改收藏、目标价或提醒开关。\n发送 /help 查看用法。";
   }
   if (command.name === "help") {
-    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏，不接受参数\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣，不接受参数\n/search 和 /price 可能向价格源查询一次，但不会刷新或修改已保存的收藏。\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。\n管理命令都要先预览再确认：/add、/remove、/target、/pause、/resume、/refresh、/alerts on、/alerts off。\n/status 和单独的 /alerts 只读取状态，不请求价格源。\n/confirm 确认码 与 /cancel 确认码 可以代替按钮。按钮本身不会直接修改收藏。";
+    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏，不接受参数\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣，不接受参数\n/search 和 /price 可能向价格源查询一次，但不会刷新或修改已保存的收藏。\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。\n管理命令都要先预览再确认：/add、/remove、/target、/pause、/resume、/refresh、/alerts on、/alerts off。\n只有 /add 接受 Coles 商品链接，其他商品命令只要数字 SKU。\n确认加入或刷新会占用一次未缓存额度。已经领取或发出的提醒不能撤回。\n/status 和单独的 /alerts 只读取状态，不请求价格源。\n/confirm 确认码 与 /cancel 确认码 可以代替按钮。按钮本身不会直接修改收藏。";
   }
   return null;
 }
@@ -306,21 +306,31 @@ function plainText(text: string): boolean {
   return true;
 }
 
-function searchButtons(text: string): InlineButton[] | undefined {
-  const seen = new Set<string>();
-  const buttons: InlineButton[] = [];
-  for (const match of text.matchAll(/SKU ([1-9]\d{0,11})/g)) {
-    const sku = match[1];
-    if (!sku || seen.has(sku)) {
-      continue;
-    }
-    seen.add(sku);
-    buttons.push({ text: `准备加入 ${sku}`.slice(0, 32), data: `a:${sku}` });
-    if (buttons.length >= 5) {
-      break;
-    }
+function numericSku(value: string): boolean {
+  return /^[1-9]\d{0,11}$/.test(value);
+}
+
+function colesSku(value: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
   }
-  return buttons.length > 0 ? buttons : undefined;
+  const host = url.hostname.toLowerCase();
+  if ((host !== "www.coles.com.au" && host !== "coles.com.au") || url.search !== "" || url.hash !== "") {
+    return false;
+  }
+  const match = url.pathname.match(/\/product\/(?:.*-)?(\d+)\/?$/);
+  return match?.[1] !== undefined && numericSku(match[1]);
+}
+
+function validAmount(value: string): boolean {
+  if (!/^(?:0|[1-9]\d{0,3})(?:\.\d{1,2})?$/.test(value)) {
+    return false;
+  }
+  const amount = Number(value);
+  return Number.isFinite(amount) && amount >= 0 && amount <= 9999.99;
 }
 
 async function callManagement(
@@ -372,29 +382,36 @@ async function callManagement(
 }
 
 function managementCommand(name: string, argument: string): OutboundMessage | null {
-  if (name === "status" || (name === "alerts" && argument.length === 0)) {
-    if (name === "status" && argument.length > 0) {
-      return outbound("状态查询不接受参数。没有请求价格源，也没有修改收藏。");
-    }
-    return null;
+  if (name === "status") {
+    return argument.length === 0
+      ? null
+      : outbound("状态查询不接受参数。没有请求价格源，也没有修改收藏。");
+  }
+  if (name === "alerts") {
+    return argument.length === 0 || argument === "on" || argument === "off"
+      ? null
+      : outbound("用法是 /alerts、/alerts on 或 /alerts off。没有修改提醒。");
   }
   if (name === "confirm" || name === "cancel") {
-    if (!/^[A-Za-z0-9_-]{22}$/.test(argument)) {
-      return outbound("确认码无法使用。没有请求价格源，也没有修改收藏。");
-    }
-    return null;
+    return /^[A-Za-z0-9_-]{22}$/.test(argument)
+      ? null
+      : outbound("确认码无法使用。没有请求价格源，也没有修改收藏。");
   }
-  if (name === "refresh" && argument.length === 0) {
-    return outbound("请提供数字 SKU。没有请求价格源，也没有修改收藏。");
+  if (name === "add") {
+    return numericSku(argument) || colesSku(argument)
+      ? null
+      : outbound("请提供一个数字 SKU 或有效的 Coles 商品链接。没有请求价格源，也没有修改收藏。");
   }
-  if ((name === "add" || name === "remove" || name === "pause" || name === "resume" || name === "refresh") && argument.length === 0) {
-    return outbound("请提供数字 SKU 或有效的 Coles 商品链接。没有请求价格源，也没有修改收藏。");
+  if (name === "target") {
+    const parts = argument.split(" ");
+    return parts.length === 2 && numericSku(parts[0] ?? "") && (parts[1] === "off" || validAmount(parts[1] ?? ""))
+      ? null
+      : outbound("用法是 /target SKU 金额，或 /target SKU off。没有请求价格源。");
   }
-  if (name === "target" && argument.length === 0) {
-    return outbound("用法是 /target SKU 金额，或 /target SKU off。没有请求价格源。");
-  }
-  if (name === "alerts" && argument !== "on" && argument !== "off") {
-    return outbound("用法是 /alerts、/alerts on 或 /alerts off。没有修改提醒。");
+  if (name === "remove" || name === "pause" || name === "resume" || name === "refresh") {
+    return numericSku(argument)
+      ? null
+      : outbound("请提供一个数字 SKU。没有请求价格源，也没有修改收藏。");
   }
   return null;
 }
@@ -432,7 +449,7 @@ async function commandReply(env: TelegramEnv, updateId: number, text: string): P
     case "history":
     case "deals": {
       const answer = await queryReply(env, updateId, command);
-      return outbound(answer, command.name === "search" ? searchButtons(answer) : undefined);
+      return outbound(answer);
     }
     case "add":
     case "remove":
@@ -538,6 +555,10 @@ function authorizedCallback(
   if (!isObject(chat) || chat["type"] !== "private") {
     return "ignore";
   }
+  if (!isSafeInteger(message["message_id"]) || message["message_id"] <= 0
+    || !isSafeInteger(message["date"]) || message["date"] <= 0) {
+    return "ignore";
+  }
   if (!isSafeInteger(from["id"]) || !isSafeInteger(chat["id"])
     || String(from["id"]) !== env.TELEGRAM_OWNER_USER_ID
     || String(chat["id"]) !== env.TELEGRAM_OWNER_CHAT_ID) {
@@ -560,7 +581,7 @@ async function callbackReply(env: TelegramEnv, data: string): Promise<OutboundMe
     return callManagement(env, "cancel", { token: cancel[1] });
   }
   if (add?.[1]) {
-    return callManagement(env, "prepare", { operation: "add", argument: add[1] });
+    return outbound("加入按钮已停用。请发送 /add 和一个数字 SKU 或 Coles 商品链接。没有请求价格源，也没有修改收藏。");
   }
   return outbound("这个按钮无法使用。没有请求价格源，也没有修改收藏。");
 }

@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS telegram_management_intents (
   status TEXT NOT NULL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
+  claimed_at TEXT,
   finished_at TEXT,
   outcome TEXT
 );
