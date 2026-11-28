@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { SOURCE_CURRENT_WINDOW_MS } from "@easypws/adapters";
 import type { Env } from "./catalogue.js";
 import { sydneyDay } from "./monitor.js";
 import { runPriceQuery, TELEGRAM_QUERY_BUDGET } from "./query.js";
@@ -344,7 +345,7 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
       ).bind(
         `pad-${index}`,
         JSON.stringify({ items: [{ sku: "1251527", name: "Pad", price: 1, regular: null, sourceTimestamp: null }] }),
-        burstNow.toISOString(),
+        new Date().toISOString(),
       ).run();
     }
     const pruned = await runPriceQuery(env, {
@@ -529,6 +530,140 @@ test("query replay, freshness and command bounds stay closed on a real local D1"
     assert.equal(uncertain.status, "provider_error");
     assert.equal(uncertain.text.includes("AUD"), false);
     assert.equal(fetchMock.calls(), before);
+  } finally {
+    fetchMock.restore();
+    await local.dispose();
+  }
+});
+
+test("local cache timestamps stay inside ten minutes and do not reuse source skew", { timeout: 180000 }, async () => {
+  const local = await localD1("clock");
+  const fetchMock = mockOmkar(() => ({ status: 200, body: { products: [MILK] } }));
+  const ttl = 10 * 60 * 1000;
+  const assessedMs = Date.parse("2026-11-29T12:00:00.000Z");
+  const assessedAt = new Date(assessedMs);
+  const day = new Date("2026-11-27T12:30:00.000Z");
+  const laterDay = new Date("2026-11-28T02:00:00.000Z");
+  async function plant(
+    label: string,
+    storedMs: number,
+    retrievedMs: number,
+    price: number,
+    sourceTimestamp: string | null = "2026-11-28T00:00:00.000Z",
+    sku = "1251527",
+  ): Promise<void> {
+    await local.db.prepare(
+      "INSERT INTO telegram_query_cache (cache_key, payload, stored_at) VALUES (?, ?, ?)",
+    ).bind(
+      await key(`search|4166|${label}`),
+      JSON.stringify({
+        retrievedAt: new Date(retrievedMs).toISOString(),
+        items: [{ sku, name: label, price, regular: null, sourceTimestamp }],
+      }),
+      new Date(storedMs).toISOString(),
+    ).run();
+  }
+  try {
+    const env = envOf(local.db);
+    await plant("plus one", assessedMs + 1, assessedMs, 41.01);
+    const plusOne = await runPriceQuery(env, {
+      operation: "search",
+      argument: "plus one",
+      requestKey: await key("plus-one"),
+    }, day, assessedAt);
+    assert.equal(plusOne.text.includes("41.01"), false);
+    assert.equal(fetchMock.calls(), 1);
+
+    await plant("plus four", assessedMs + 4 * 60 * 1000, assessedMs, 44.04);
+    const plusFour = await runPriceQuery(env, {
+      operation: "search",
+      argument: "plus four",
+      requestKey: await key("plus-four"),
+    }, day, assessedAt);
+    assert.equal(plusFour.text.includes("44.04"), false);
+    assert.equal(fetchMock.calls(), 2);
+
+    await plant("old retrieval", assessedMs - 60_000, assessedMs - ttl - 60_000, 51.11);
+    const oldRetrieval = await runPriceQuery(env, {
+      operation: "search",
+      argument: "old retrieval",
+      requestKey: await key("old-retrieval"),
+    }, day, assessedAt);
+    assert.equal(oldRetrieval.text.includes("51.11"), false);
+    assert.equal(fetchMock.calls(), 3);
+
+    await plant("reversed", assessedMs - 2 * 60_000, assessedMs - 60_000, 52.22);
+    const reversed = await runPriceQuery(env, {
+      operation: "search",
+      argument: "reversed",
+      requestKey: await key("reversed"),
+    }, day, assessedAt);
+    assert.equal(reversed.text.includes("52.22"), false);
+    assert.equal(fetchMock.calls(), 4);
+
+    await plant("exact ttl", assessedMs - ttl, assessedMs - ttl, 12.34);
+    const exact = await runPriceQuery(env, {
+      operation: "search",
+      argument: "exact ttl",
+      requestKey: await key("exact-ttl"),
+    }, day, assessedAt);
+    assert.match(exact.text, /12\.34/);
+    assert.match(exact.text, /缓存/);
+    assert.equal(fetchMock.calls(), 4);
+    const pastBoundary = await runPriceQuery(env, {
+      operation: "search",
+      argument: "exact ttl",
+      requestKey: await key("past-ttl"),
+    }, laterDay, new Date(assessedMs + 1));
+    assert.equal(pastBoundary.text.includes("12.34"), false);
+    assert.equal(fetchMock.calls(), 5);
+
+    const source = assessedMs - 5 * 60_000 - SOURCE_CURRENT_WINDOW_MS + 60_000;
+    await plant("crossed source", assessedMs - 5 * 60_000, assessedMs - 5 * 60_000, 13.13, new Date(source).toISOString());
+    const crossed = await runPriceQuery(env, {
+      operation: "search",
+      argument: "crossed source",
+      requestKey: await key("crossed-source"),
+    }, laterDay, assessedAt);
+    assert.match(crossed.text, /13\.13/);
+    assert.match(crossed.text, /已超过 24 小时/);
+    assert.match(crossed.text, /历史报告价/);
+    assert.equal(crossed.text.includes("来源时效在 24 小时内"), false);
+    assert.equal(crossed.text.includes("新鲜度已另行确认"), false);
+    assert.equal(fetchMock.calls(), 5);
+
+    for (let index = 0; index < TELEGRAM_QUERY_BUDGET; index += 1) {
+      await local.db.prepare(
+        "INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at) VALUES (?, '2026-11-26', 'search', ?)",
+      ).bind(await key(`clock-pad-${index}`), "2026-11-25T13:00:00.000Z").run();
+    }
+    await plant("hidden quota", assessedMs + 1, assessedMs, 88.88);
+    const hidden = await runPriceQuery(env, {
+      operation: "search",
+      argument: "hidden quota",
+      requestKey: await key("hidden-quota"),
+    }, new Date("2026-11-25T13:00:00.000Z"), assessedAt);
+    assert.equal(hidden.status, "quota");
+    assert.equal(hidden.text.includes("88.88"), false);
+    assert.equal(fetchMock.calls(), 5);
+
+    await plant("bad price", assessedMs - 60_000, assessedMs - 60_000, -1);
+    const badPrice = await runPriceQuery(env, {
+      operation: "search",
+      argument: "bad price",
+      requestKey: await key("bad-price"),
+    }, laterDay, assessedAt);
+    assert.equal(badPrice.text.includes("bad price"), false);
+    assert.equal(fetchMock.calls(), 6);
+    await plant("bad sku", assessedMs - 60_000, assessedMs - 60_000, 66.66, "2026-11-28T00:00:00.000Z", "nope");
+    const badSku = await runPriceQuery(env, {
+      operation: "search",
+      argument: "bad sku",
+      requestKey: await key("bad-sku"),
+    }, laterDay, assessedAt);
+    assert.equal(badSku.text.includes("66.66"), false);
+    assert.equal(badSku.text.includes("nope"), false);
+    assert.equal(fetchMock.calls(), 7);
   } finally {
     fetchMock.restore();
     await local.dispose();

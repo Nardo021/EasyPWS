@@ -5,6 +5,7 @@ export {
   assessListingPage,
   classifyQuote,
   compareStoreQuotes,
+  SOURCE_CURRENT_WINDOW_MS,
   SOURCE_FUTURE_SKEW_MS,
   trustedUtcMs,
 } from "./evidence/contract.js";

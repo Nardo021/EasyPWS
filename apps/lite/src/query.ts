@@ -2,7 +2,6 @@ import {
   classifyQuote,
   COLES_MARRICKVILLE_STORE_ID,
   parseColesProductId,
-  SOURCE_FUTURE_SKEW_MS,
   trustedUtcMs,
   type FreshnessVerdict,
   type SourceAge,
@@ -248,33 +247,58 @@ async function reserve(
   return existing ? "replay" : "quota";
 }
 
-function cacheClock(storedAt: string, nowMs: number): "ok" | "expired" | "invalid" {
+/**
+ * Local retention clock. It does not use the upstream five-minute source skew.
+ * One assessment instant T is captured for the read. A row is usable only when
+ * retrievedAt and storedAt are valid UTC, retrievedAt <= storedAt <= T, and both
+ * ages are <= CACHE_TTL_MS. Age equal to the TTL stays inside. One millisecond
+ * past it does not. storedAt after T, or retrievedAt after storedAt, is an
+ * invalid miss. Storage older than the TTL is expired.
+ */
+function localCacheVerdict(
+  retrievedAt: string,
+  storedAt: string,
+  assessedMs: number,
+): "ok" | "expired" | "invalid" {
   const storedMs = trustedUtcMs(storedAt);
-  if (storedMs === null) {
+  const retrievedMs = trustedUtcMs(retrievedAt);
+  if (storedMs === null || retrievedMs === null || storedMs > assessedMs || retrievedMs > storedMs) {
     return "invalid";
   }
-  const age = nowMs - storedMs;
-  if (age < -SOURCE_FUTURE_SKEW_MS) {
-    return "invalid";
-  }
-  if (age > CACHE_TTL_MS) {
+  if (assessedMs - storedMs > CACHE_TTL_MS) {
     return "expired";
+  }
+  if (assessedMs - retrievedMs > CACHE_TTL_MS) {
+    return "invalid";
   }
   return "ok";
 }
 
-async function readCache(env: Env, cacheKey: string): Promise<CachedPayload | "expired" | "invalid" | null> {
+async function readCache(
+  env: Env,
+  cacheKey: string,
+  assessedAt: Date,
+): Promise<CachedPayload | "expired" | "invalid" | null> {
   const row = await env.DB.prepare(
     "SELECT payload, stored_at FROM telegram_query_cache WHERE cache_key = ?",
   ).bind(cacheKey).first<{ payload: string; stored_at: string }>();
   if (!row) {
     return null;
   }
-  const clock = cacheClock(row.stored_at, Date.now());
-  if (clock !== "ok") {
-    return clock;
+  const assessedMs = assessedAt.getTime();
+  const storedMs = trustedUtcMs(row.stored_at);
+  if (storedMs === null || storedMs > assessedMs) {
+    return "invalid";
   }
-  return parseCached(row.payload) ?? "invalid";
+  if (assessedMs - storedMs > CACHE_TTL_MS) {
+    return "expired";
+  }
+  const payload = parseCached(row.payload);
+  if (!payload) {
+    return "invalid";
+  }
+  const verdict = localCacheVerdict(payload.retrievedAt, row.stored_at, assessedMs);
+  return verdict === "ok" ? payload : verdict;
 }
 
 function parseCached(payload: string): CachedPayload | null {
@@ -288,10 +312,6 @@ function parseCached(payload: string): CachedPayload | null {
     return null;
   }
   if (!isRecord(parsed) || typeof parsed["retrievedAt"] !== "string" || !Array.isArray(parsed["items"])) {
-    return null;
-  }
-  const retrievedMs = trustedUtcMs(parsed["retrievedAt"]);
-  if (retrievedMs === null || Date.now() - retrievedMs < -SOURCE_FUTURE_SKEW_MS) {
     return null;
   }
   if (parsed["items"].length < 1 || parsed["items"].length > SEARCH_LIMIT) {
@@ -330,13 +350,14 @@ function parseCached(payload: string): CachedPayload | null {
   return { retrievedAt: parsed["retrievedAt"], items };
 }
 
-async function writeCache(env: Env, cacheKey: string, payload: CachedPayload, now: Date): Promise<void> {
+async function writeCache(env: Env, cacheKey: string, payload: CachedPayload): Promise<void> {
   const body = JSON.stringify({ retrievedAt: payload.retrievedAt, items: payload.items });
   if (body.length > 4000) {
     return;
   }
-  const at = new Date().toISOString();
-  const expiredBefore = new Date(now.getTime() - CACHE_TTL_MS).toISOString();
+  const writtenAt = new Date();
+  const at = writtenAt.toISOString();
+  const expiredBefore = new Date(writtenAt.getTime() - CACHE_TTL_MS).toISOString();
   await env.DB.batch([
     env.DB.prepare(
       "INSERT OR REPLACE INTO telegram_query_cache (cache_key, payload, stored_at) VALUES (?, ?, ?)",
@@ -397,7 +418,7 @@ function freshnessLabel(freshness: FreshnessVerdict): string {
   }
 }
 
-function evidenceSentence(item: CachedItem, retrievedAt: string): string {
+function evidenceSentence(item: CachedItem, retrievedAt: string, assessedAt: string): string {
   const classified = classifyQuote({
     id: item.sku,
     name: item.name,
@@ -407,7 +428,7 @@ function evidenceSentence(item: CachedItem, retrievedAt: string): string {
     isOnSpecial: false,
     retrievedAt,
     sourceTimestamp: item.sourceTimestamp,
-    assessedAt: retrievedAt,
+    assessedAt,
   });
   const source = classified.sourceTimestampState === "present" && item.sourceTimestamp
     && trustedUtcMs(item.sourceTimestamp) !== null
@@ -416,7 +437,7 @@ function evidenceSentence(item: CachedItem, retrievedAt: string): string {
   return `${source}。${sourceAgeLabel(classified.sourceAge)}。${freshnessLabel(classified.freshness)}。`;
 }
 
-function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean): string {
+function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean, assessedAt: string): string {
   const copy = sourceCopy(true);
   const lines = [
     cached
@@ -430,7 +451,7 @@ function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean): 
     const link = colesLink(item.sku);
     const regular = item.regular !== null && item.regular > item.price ? `，记录原价 ${aud(item.regular)}` : "";
     lines.push(`${plain(item.name, 80)}｜SKU ${item.sku}｜${aud(item.price)}${regular}`);
-    lines.push(evidenceSentence(item, retrievedAt));
+    lines.push(evidenceSentence(item, retrievedAt, assessedAt));
     if (link) {
       lines.push(link);
     }
@@ -465,7 +486,7 @@ function toCachedItem(product: {
   };
 }
 
-async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQueryReply> {
+async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt?: Date): Promise<PriceQueryReply> {
   const operation = input.operation === "price" ? "price" : "search";
   const argument = liveArgument(operation, input.argument);
   if (typeof argument !== "string") {
@@ -498,10 +519,11 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
     const unreachable: never = claim;
     return unreachable;
   }
+  const assessedAt = cacheAssessedAt ?? new Date();
   const cacheKey = await digest(`${operation}|${COLES_MARRICKVILLE_STORE_ID}|${argument}`);
-  const cached = await readCache(env, cacheKey);
+  const cached = await readCache(env, cacheKey, assessedAt);
   if (cached && cached !== "expired" && cached !== "invalid") {
-    return reply("ok", formatLive(cached.items, cached.retrievedAt, true));
+    return reply("ok", formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString()));
   }
   let gate: "reserved" | "replay" | "quota" | "ambiguous";
   try {
@@ -539,8 +561,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
         return reply("unavailable", "没有可用的商品报价。这次查询已计入今日次数，没有自动重试。");
       }
       const payload = { retrievedAt, items };
-      await writeCache(env, cacheKey, payload, now);
-      return reply("ok", formatLive(items, retrievedAt, false));
+      await writeCache(env, cacheKey, payload);
+      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt));
     } else {
       const loaded = await detailsReported(env, argument);
       const retrievedAt = new Date().toISOString();
@@ -557,8 +579,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date): Promise<PriceQ
         return reply("unavailable", "没有可用的商品报价。这次查询已计入今日次数，没有自动重试。");
       }
       const payload = { retrievedAt, items };
-      await writeCache(env, cacheKey, payload, now);
-      return reply("ok", formatLive(items, retrievedAt, false));
+      await writeCache(env, cacheKey, payload);
+      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt));
     }
   } catch (error) {
     if (error instanceof HttpError) {
@@ -690,7 +712,12 @@ export function acceptQueryReply(value: unknown): PriceQueryReply | null {
 }
 
 /** Read-only Telegram query. Search and price may call Omkar once; stored commands never do. */
-export async function runPriceQuery(env: Env, input: unknown, now = new Date()): Promise<PriceQueryReply> {
+export async function runPriceQuery(
+  env: Env,
+  input: unknown,
+  now = new Date(),
+  cacheAssessedAt?: Date,
+): Promise<PriceQueryReply> {
   const parsed = parseInput(input);
   if (isReply(parsed)) {
     return parsed;
@@ -699,7 +726,7 @@ export async function runPriceQuery(env: Env, input: unknown, now = new Date()):
   switch (query.operation) {
     case "search":
     case "price":
-      return liveQuery(env, query, now);
+      return liveQuery(env, query, now, cacheAssessedAt);
     case "watchlist":
       return watchlist(env);
     case "history":

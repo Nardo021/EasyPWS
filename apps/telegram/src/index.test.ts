@@ -222,6 +222,26 @@ test("malformed query arguments never call the price binding", async () => {
   assert.equal(messages.some((message) => message.includes("AUD")), false);
 });
 
+test("unauthorized query commands do not invoke the price binding", async () => {
+  const invocations: unknown[] = [];
+  const bound = env();
+  bound.PRICE_QUERY = {
+    query: async (input) => {
+      invocations.push(input);
+      return { status: "ok", text: "AUD 9.99" };
+    },
+  };
+  const messages: string[] = [];
+  for (const [index, text] of ["/refresh", "/query", "/admin", "/omkar"].entries()) {
+    const response = await handleTelegramWebhook(request(update(text, { id: 500 + index })), bound,
+      async ({ text: sent }) => { messages.push(sent); });
+    assert.equal(response.status, 200, text);
+  }
+  assert.equal(messages.length, 4);
+  assert.deepEqual(invocations, []);
+  assert.equal(messages.some((message) => message.includes("AUD")), false);
+});
+
 test("a query result is sent once and invalid RPC output is not forwarded", async () => {
   const seen: unknown[] = [];
   const db = new FakeDb();
