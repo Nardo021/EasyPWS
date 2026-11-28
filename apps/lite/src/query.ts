@@ -44,6 +44,7 @@ export interface PriceQueryReply {
 type LiveOperation = "search" | "price";
 type StoredOperation = "watchlist" | "history" | "deals";
 type QueryOperation = LiveOperation | StoredOperation;
+export type CountedTelegramOperation = LiveOperation | "add" | "refresh";
 
 interface QueryInput {
   operation: QueryOperation;
@@ -185,10 +186,10 @@ async function digest(value: string): Promise<string> {
   return [...new Uint8Array(bytes)].map((part) => part.toString(16).padStart(2, "0")).join("");
 }
 
-async function claimIdentity(
+export async function claimTelegramIdentity(
   env: Env,
   requestKey: string,
-  operation: LiveOperation,
+  operation: CountedTelegramOperation,
   argumentDigest: string,
   now: Date,
 ): Promise<"claimed" | "replay" | "mismatch" | "ambiguous"> {
@@ -217,10 +218,10 @@ async function claimIdentity(
   return "mismatch";
 }
 
-async function reserve(
+export async function reserveTelegramAttempt(
   env: Env,
   requestKey: string,
-  operation: LiveOperation,
+  operation: CountedTelegramOperation,
   now: Date,
 ): Promise<"reserved" | "replay" | "quota" | "ambiguous"> {
   if (!/^[0-9a-f]{64}$/.test(requestKey)) {
@@ -502,7 +503,7 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   const argumentDigest = await digest(`${operation}|${argument}`);
   let claim: "claimed" | "replay" | "mismatch" | "ambiguous";
   try {
-    claim = await claimIdentity(env, input.requestKey, operation, argumentDigest, now);
+    claim = await claimTelegramIdentity(env, input.requestKey, operation, argumentDigest, now);
   } catch {
     return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
@@ -527,7 +528,7 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   }
   let gate: "reserved" | "replay" | "quota" | "ambiguous";
   try {
-    gate = await reserve(env, input.requestKey, operation, now);
+    gate = await reserveTelegramAttempt(env, input.requestKey, operation, now);
   } catch {
     return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
@@ -538,7 +539,7 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
     if (cached === "expired") {
       return reply("stale", "缓存已过期，今日未缓存查询额度已用完。没有把旧价格当作当前价格。");
     }
-    return reply("quota", "今日 Telegram 未缓存查询已用完 5 次。这次没有请求价格源。这不是全局供应商额度上限。");
+    return reply("quota", "今日 Telegram 未缓存请求已用完 5 次。搜索、价格、确认后的加入和刷新共用这次数。这次没有请求价格源。这不是全局供应商额度上限。");
   }
   if (gate === "ambiguous") {
     return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");

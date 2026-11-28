@@ -4,6 +4,15 @@
  */
 export interface PriceQueryBinding {
   query(input: unknown): Promise<unknown>;
+  prepare?(input: unknown): Promise<unknown>;
+  confirm?(input: unknown): Promise<unknown>;
+  cancel?(input: unknown): Promise<unknown>;
+  status?(input: unknown): Promise<unknown>;
+}
+
+export interface InlineButton {
+  text: string;
+  data: string;
 }
 
 export interface TelegramEnv {
@@ -20,7 +29,10 @@ export interface SendMessageInput {
   chatId: string;
   text: string;
   botToken: string;
+  buttons?: InlineButton[];
 }
+
+export type CallbackAcknowledger = (callbackId: string, botToken: string) => Promise<void>;
 export type MessageSender = (message: SendMessageInput) => Promise<void>;
 
 type JsonObject = Record<string, unknown>;
@@ -103,6 +115,20 @@ async function readBoundedBody(request: Request): Promise<string | null> {
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
 }
 
+const MANAGEMENT_STATUSES = new Set([
+  "preview",
+  "ok",
+  "cancelled",
+  "conflict",
+  "expired",
+  "invalid",
+  "quota",
+  "rejected",
+  "provider_error",
+  "unknown",
+  "unavailable",
+]);
+
 const QUERY_STATUSES = new Set([
   "ok",
   "unavailable",
@@ -152,10 +178,10 @@ function parseOwnerCommand(text: string): OwnerCommand | null {
 
 function localCommandReply(command: OwnerCommand): string | null {
   if (command.name === "start") {
-    return "EasyPWS 已连接到你的 Telegram 私聊。\n可查询 /search、/price、/watchlist、/history、/deals。\n价格是第三方 API 报告价，不是 Coles 官方核验价。\n查询不会修改收藏、目标价或提醒开关。\n发送 /help 查看用法。";
+    return "EasyPWS 已连接到你的 Telegram 私聊。\n可查询 /search、/price、/watchlist、/history、/deals。\n管理收藏或提醒前会先给出预览，需要 /confirm 才会修改。\n价格是第三方 API 报告价，不是 Coles 官方核验价。\n查询不会修改收藏、目标价或提醒开关。\n发送 /help 查看用法。";
   }
   if (command.name === "help") {
-    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏，不接受参数\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣，不接受参数\n/search 和 /price 可能向价格源查询一次，但不会刷新或修改已保存的收藏。\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。";
+    return "EasyPWS 私人查询\n/search 关键词 — 最多 5 个结果，门店 4166\n/price SKU — 查询一个数字商品编号\n/watchlist — 已保存的收藏，不接受参数\n/history SKU — 已收藏商品的价格记录\n/deals — 收藏中已记录的折扣，不接受参数\n/search 和 /price 可能向价格源查询一次，但不会刷新或修改已保存的收藏。\n价格单位为 AUD。第三方 API 报告价，不是 Coles 官方核验价。\n查询不会刷新价格、加入收藏或改变提醒。\n管理命令都要先预览再确认：/add、/remove、/target、/pause、/resume、/refresh、/alerts on、/alerts off。\n/status 和单独的 /alerts 只读取状态，不请求价格源。\n/confirm 确认码 与 /cancel 确认码 可以代替按钮。按钮本身不会直接修改收藏。";
   }
   return null;
 }
@@ -220,24 +246,207 @@ async function queryReply(env: TelegramEnv, updateId: number, command: OwnerComm
   return acceptQueryText(output) ?? "查询结果无法使用。没有把未验证的内容当作价格。";
 }
 
-async function commandReply(env: TelegramEnv, updateId: number, text: string): Promise<string> {
+interface OutboundMessage {
+  text: string;
+  buttons?: InlineButton[];
+}
+
+function outbound(text: string, buttons?: InlineButton[]): OutboundMessage {
+  return buttons && buttons.length > 0 ? { text, buttons } : { text };
+}
+
+function acceptManagement(value: unknown): { text: string; buttons?: InlineButton[] } | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  const status = record["status"];
+  const text = record["text"];
+  if (typeof status !== "string" || !MANAGEMENT_STATUSES.has(status) || typeof text !== "string") {
+    return null;
+  }
+  if (text.length === 0 || text.length > 3500 || !plainText(text)) {
+    return null;
+  }
+  const rawButtons = record["buttons"];
+  if (rawButtons === undefined) {
+    return { text };
+  }
+  if (!Array.isArray(rawButtons) || rawButtons.length > 8) {
+    return null;
+  }
+  const buttons: InlineButton[] = [];
+  for (const button of rawButtons) {
+    if (!button || typeof button !== "object" || Array.isArray(button)) {
+      return null;
+    }
+    const label = (button as Record<string, unknown>)["text"];
+    const data = (button as Record<string, unknown>)["data"];
+    if (typeof label !== "string" || typeof data !== "string" || label.length === 0 || label.length > 32) {
+      return null;
+    }
+    if (new TextEncoder().encode(data).byteLength === 0 || new TextEncoder().encode(data).byteLength > 64) {
+      return null;
+    }
+    if (!/^(?:[cx]:[A-Za-z0-9_-]{22}|a:[1-9]\d{0,11})$/.test(data)) {
+      return null;
+    }
+    buttons.push({ text: label, data });
+  }
+  return { text, buttons };
+}
+
+function plainText(text: string): boolean {
+  for (const char of text) {
+    const code = char.charCodeAt(0);
+    if (code !== 10 && (code < 32 || code === 127)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function searchButtons(text: string): InlineButton[] | undefined {
+  const seen = new Set<string>();
+  const buttons: InlineButton[] = [];
+  for (const match of text.matchAll(/SKU ([1-9]\d{0,11})/g)) {
+    const sku = match[1];
+    if (!sku || seen.has(sku)) {
+      continue;
+    }
+    seen.add(sku);
+    buttons.push({ text: `准备加入 ${sku}`.slice(0, 32), data: `a:${sku}` });
+    if (buttons.length >= 5) {
+      break;
+    }
+  }
+  return buttons.length > 0 ? buttons : undefined;
+}
+
+async function callManagement(
+  env: TelegramEnv,
+  method: "prepare" | "confirm" | "cancel" | "status",
+  payload: Record<string, unknown>,
+): Promise<OutboundMessage> {
+  const binding = env.PRICE_QUERY;
+  if (!binding) {
+    return outbound("管理服务未连接。没有请求价格源，也没有修改收藏。");
+  }
+  let output: unknown;
+  try {
+    switch (method) {
+      case "prepare":
+        if (!binding.prepare) {
+          return outbound("管理服务未连接。没有请求价格源，也没有修改收藏。");
+        }
+        output = await binding.prepare(payload);
+        break;
+      case "confirm":
+        if (!binding.confirm) {
+          return outbound("管理服务未连接。没有请求价格源，也没有修改收藏。");
+        }
+        output = await binding.confirm(payload);
+        break;
+      case "cancel":
+        if (!binding.cancel) {
+          return outbound("管理服务未连接。没有请求价格源，也没有修改收藏。");
+        }
+        output = await binding.cancel(payload);
+        break;
+      case "status":
+        if (!binding.status) {
+          return outbound("管理服务未连接。没有请求价格源，也没有修改收藏。");
+        }
+        output = await binding.status(payload);
+        break;
+      default: {
+        const unreachable: never = method;
+        return unreachable;
+      }
+    }
+  } catch {
+    return outbound("操作没有完成，没有重试。没有把不确定的结果当成已修改。");
+  }
+  const accepted = acceptManagement(output);
+  return accepted ? outbound(accepted.text, accepted.buttons) : outbound("管理结果无法使用。没有把未验证的内容当成已修改。");
+}
+
+function managementCommand(name: string, argument: string): OutboundMessage | null {
+  if (name === "status" || (name === "alerts" && argument.length === 0)) {
+    if (name === "status" && argument.length > 0) {
+      return outbound("状态查询不接受参数。没有请求价格源，也没有修改收藏。");
+    }
+    return null;
+  }
+  if (name === "confirm" || name === "cancel") {
+    if (!/^[A-Za-z0-9_-]{22}$/.test(argument)) {
+      return outbound("确认码无法使用。没有请求价格源，也没有修改收藏。");
+    }
+    return null;
+  }
+  if (name === "refresh" && argument.length === 0) {
+    return outbound("请提供数字 SKU。没有请求价格源，也没有修改收藏。");
+  }
+  if ((name === "add" || name === "remove" || name === "pause" || name === "resume" || name === "refresh") && argument.length === 0) {
+    return outbound("请提供数字 SKU 或有效的 Coles 商品链接。没有请求价格源，也没有修改收藏。");
+  }
+  if (name === "target" && argument.length === 0) {
+    return outbound("用法是 /target SKU 金额，或 /target SKU off。没有请求价格源。");
+  }
+  if (name === "alerts" && argument !== "on" && argument !== "off") {
+    return outbound("用法是 /alerts、/alerts on 或 /alerts off。没有修改提醒。");
+  }
+  return null;
+}
+
+async function managementReply(env: TelegramEnv, command: OwnerCommand): Promise<OutboundMessage> {
+  const local = managementCommand(command.name, command.argument);
+  if (local) {
+    return local;
+  }
+  if (command.name === "status" || (command.name === "alerts" && command.argument.length === 0)) {
+    return callManagement(env, "status", {});
+  }
+  if (command.name === "confirm") {
+    return callManagement(env, "confirm", { token: command.argument });
+  }
+  if (command.name === "cancel") {
+    return callManagement(env, "cancel", { token: command.argument });
+  }
+  return callManagement(env, "prepare", { operation: command.name, argument: command.argument });
+}
+
+async function commandReply(env: TelegramEnv, updateId: number, text: string): Promise<OutboundMessage> {
   const command = parseOwnerCommand(text);
   if (!command) {
-    return "无法识别这个命令。发送 /help 查看可用查询。";
+    return outbound("无法识别这个命令。发送 /help 查看可用查询。");
   }
   const local = localCommandReply(command);
   if (local) {
-    return local;
+    return outbound(local);
   }
   switch (command.name) {
     case "search":
     case "price":
     case "watchlist":
     case "history":
-    case "deals":
-      return queryReply(env, updateId, command);
+    case "deals": {
+      const answer = await queryReply(env, updateId, command);
+      return outbound(answer, command.name === "search" ? searchButtons(answer) : undefined);
+    }
+    case "add":
+    case "remove":
+    case "target":
+    case "pause":
+    case "resume":
+    case "refresh":
+    case "alerts":
+    case "status":
+    case "confirm":
+    case "cancel":
+      return managementReply(env, command);
     default:
-      return "不支持这个命令。发送 /help 查看可用查询。不会修改收藏或提醒。";
+      return outbound("不支持这个命令。发送 /help 查看可用查询。不会修改收藏或提醒。");
   }
 }
 
@@ -259,14 +468,21 @@ async function finishUpdate(env: TelegramEnv, id: number, status: "sent" | "fail
   ).bind(status, new Date().toISOString(), id).run();
 }
 
-export async function sendTelegramMessage({ chatId, text, botToken }: SendMessageInput): Promise<void> {
+export async function sendTelegramMessage({ chatId, text, botToken, buttons }: SendMessageInput): Promise<void> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
     const response = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        disable_web_page_preview: true,
+        ...(buttons && buttons.length > 0
+          ? { reply_markup: { inline_keyboard: buttons.map((button) => [{ text: button.text, callback_data: button.data }]) } }
+          : {}),
+      }),
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -281,10 +497,79 @@ export async function sendTelegramMessage({ chatId, text, botToken }: SendMessag
   }
 }
 
+export async function answerCallbackQuery(callbackId: string, botToken: string): Promise<void> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${botToken}/answerCallbackQuery`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ callback_query_id: callbackId }),
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error("Telegram rejected answerCallbackQuery");
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function authorizedCallback(
+  update: JsonObject,
+  env: TelegramEnv,
+): { id: number; callbackId: string; data: string } | "ignore" | null {
+  if (!Object.hasOwn(update, "callback_query")) {
+    return null;
+  }
+  const id = update["update_id"];
+  const query = update["callback_query"];
+  if (!isSafeInteger(id) || id < 0 || !isObject(query)) {
+    return "ignore";
+  }
+  const from = query["from"];
+  const message = query["message"];
+  const callbackId = query["id"];
+  const data = query["data"];
+  if (!isObject(from) || !isObject(message) || typeof callbackId !== "string" || typeof data !== "string") {
+    return "ignore";
+  }
+  const chat = message["chat"];
+  if (!isObject(chat) || chat["type"] !== "private") {
+    return "ignore";
+  }
+  if (!isSafeInteger(from["id"]) || !isSafeInteger(chat["id"])
+    || String(from["id"]) !== env.TELEGRAM_OWNER_USER_ID
+    || String(chat["id"]) !== env.TELEGRAM_OWNER_CHAT_ID) {
+    return "ignore";
+  }
+  if (callbackId.length < 1 || callbackId.length > 64 || new TextEncoder().encode(data).byteLength > 64) {
+    return "ignore";
+  }
+  return { id, callbackId, data };
+}
+
+async function callbackReply(env: TelegramEnv, data: string): Promise<OutboundMessage> {
+  const confirm = /^c:([A-Za-z0-9_-]{22})$/.exec(data);
+  const cancel = /^x:([A-Za-z0-9_-]{22})$/.exec(data);
+  const add = /^a:([1-9]\d{0,11})$/.exec(data);
+  if (confirm?.[1]) {
+    return callManagement(env, "confirm", { token: confirm[1] });
+  }
+  if (cancel?.[1]) {
+    return callManagement(env, "cancel", { token: cancel[1] });
+  }
+  if (add?.[1]) {
+    return callManagement(env, "prepare", { operation: "add", argument: add[1] });
+  }
+  return outbound("这个按钮无法使用。没有请求价格源，也没有修改收藏。");
+}
+
 export async function handleTelegramWebhook(
   request: Request,
   env: TelegramEnv,
   send: MessageSender = sendTelegramMessage,
+  acknowledge: CallbackAcknowledger = answerCallbackQuery,
 ): Promise<Response> {
   const path = new URL(request.url).pathname;
   if (path !== "/webhook" || request.method !== "POST") {
@@ -319,25 +604,44 @@ export async function handleTelegramWebhook(
   if (!isObject(update)) {
     return json(400);
   }
-  const message = authorizedMessage(update, env);
-  if (!message) {
+  const callback = authorizedCallback(update, env);
+  if (callback === "ignore") {
+    return json(200);
+  }
+  const message = callback ? null : authorizedMessage(update, env);
+  if (!callback && !message) {
     // No data and no hint about the private owner; ignore strangers and group updates.
     return json(200);
   }
+  const updateId = callback ? callback.id : message?.id;
+  if (updateId === undefined) {
+    return json(200);
+  }
   try {
-    if (!(await claimUpdate(env, message.id))) {
+    if (!(await claimUpdate(env, updateId))) {
       return json(200);
     }
   } catch {
     // Fail closed: Telegram can retry while no update has been claimed.
     return json(503);
   }
+  if (callback) {
+    try {
+      await acknowledge(callback.callbackId, env.TELEGRAM_BOT_TOKEN);
+    } catch {
+      // The acknowledgement is one attempt. Do not retry it.
+    }
+  }
   let status: "sent" | "failed" = "failed";
   try {
+    const outgoing = callback
+      ? await callbackReply(env, callback.data)
+      : await commandReply(env, updateId, message?.text ?? "");
     await send({
-      chatId: message.chatId,
+      chatId: env.TELEGRAM_OWNER_CHAT_ID,
       botToken: env.TELEGRAM_BOT_TOKEN,
-      text: await commandReply(env, message.id, message.text),
+      text: outgoing.text,
+      ...(outgoing.buttons ? { buttons: outgoing.buttons } : {}),
     });
     status = "sent";
   } catch {
@@ -345,7 +649,7 @@ export async function handleTelegramWebhook(
     // rather than retried blindly, avoiding duplicate messages.
   }
   try {
-    await finishUpdate(env, message.id, status);
+    await finishUpdate(env, updateId, status);
   } catch {
     // A claim already exists: acknowledging prevents a blind duplicate send.
   }

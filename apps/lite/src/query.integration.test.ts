@@ -874,6 +874,28 @@ test("both private RPC directions work across two local workers", { timeout: 180
     assert.match(sent[1] ?? "", /价格提醒/);
     assert.match(sent[1] ?? "", /报告价/);
     assert.equal(providerCalls, 1);
+    const statusResponse = await telegram.fetch("https://easypws-telegram.yanze.me/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "this_is_a_local_test_secret_1234567890",
+      },
+      body: JSON.stringify({
+        update_id: 777,
+        message: {
+          message_id: 3,
+          date: 1,
+          from: { id: 123456789, is_bot: false, first_name: "Owner" },
+          chat: { id: 123456789, type: "private" },
+          text: "/status",
+        },
+      }),
+    });
+    assert.equal(statusResponse.status, 200);
+    assert.equal(providerCalls, 1);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2] ?? "", /提醒/);
+    assert.match(sent[2] ?? "", /没有请求价格源/);
   } finally {
     globalThis.fetch = original;
     await server.close().catch(() => undefined);

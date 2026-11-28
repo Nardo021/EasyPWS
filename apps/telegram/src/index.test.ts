@@ -326,6 +326,122 @@ test("price delivery is not a public fetch route", async () => {
   }
 });
 
+test("management previews and malformed callbacks do not commit", async () => {
+  const calls: Array<{ method: string; input: unknown }> = [];
+  const bound = env(new FakeDb());
+  const reply = { status: "preview", text: "将加入收藏。确认前不会请求价格源。", token: "abcdefghijklmnopqrstuv", buttons: [
+    { text: "确认", data: "c:abcdefghijklmnopqrstuv" },
+    { text: "取消", data: "x:abcdefghijklmnopqrstuv" },
+  ] };
+  bound.PRICE_QUERY = {
+    query: async (input) => {
+      calls.push({ method: "query", input });
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async (input) => {
+      calls.push({ method: "prepare", input });
+      return reply;
+    },
+    confirm: async (input) => {
+      calls.push({ method: "confirm", input });
+      return { status: "ok", text: "已确认。没有再次请求价格源。" };
+    },
+    cancel: async (input) => {
+      calls.push({ method: "cancel", input });
+      return { status: "cancelled", text: "已取消。没有请求价格源。" };
+    },
+    status: async (input) => {
+      calls.push({ method: "status", input });
+      return { status: "ok", text: "提醒：已关闭。没有请求价格源。" };
+    },
+  };
+  const messages: string[] = [];
+  const acks: string[] = [];
+  await handleTelegramWebhook(request(update("/refresh", { id: 900 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/status extra", { id: 901 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/status", { id: 902 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/confirm not-a-token", { id: 903 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request({
+    update_id: 904,
+    callback_query: {
+      id: "cb-bad",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 4, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "drop",
+    },
+  }), bound, async ({ text }) => { messages.push(text); }, async (callbackId) => { acks.push(callbackId); });
+  await handleTelegramWebhook(request({
+    update_id: 905,
+    callback_query: {
+      id: "cb-add",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 5, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "a:1251527",
+    },
+  }), bound, async ({ text }) => { messages.push(text); }, async () => { throw new Error("ack failed"); });
+  assert.deepEqual(calls.map((call) => call.method), ["status", "prepare"]);
+  assert.equal(calls.some((call) => call.method === "query" || call.method === "confirm"), false);
+  assert.match(messages[0] ?? "", /没有请求价格源/);
+  assert.match(messages[4] ?? "", /按钮无法使用/);
+  assert.match(messages[5] ?? "", /确认前不会请求价格源/);
+  assert.deepEqual(acks, ["cb-bad"]);
+});
+
+test("text confirm works without an inline callback", async () => {
+  const calls: unknown[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => ({ status: "ok", text: "nope" }),
+    confirm: async (input) => {
+      calls.push(input);
+      return { status: "ok", text: "已按确认码执行。没有请求价格源。" };
+    },
+  };
+  const messages: string[] = [];
+  const response = await handleTelegramWebhook(
+    request(update("/confirm abcdefghijklmnopqrstuv", { id: 910 })),
+    bound,
+    async ({ text }) => { messages.push(text); },
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [{ token: "abcdefghijklmnopqrstuv" }]);
+  assert.match(messages[0] ?? "", /已按确认码执行/);
+});
+
+test("a stranger callback is ignored before any management call", async () => {
+  const bound = env(new FakeDb());
+  let called = false;
+  bound.PRICE_QUERY = {
+    query: async () => ({ status: "ok", text: "nope" }),
+    confirm: async () => {
+      called = true;
+      return { status: "ok", text: "nope" };
+    },
+  };
+  let sent = false;
+  const response = await handleTelegramWebhook(request({
+    update_id: 911,
+    callback_query: {
+      id: "cb-stranger",
+      from: { id: 999, is_bot: false, first_name: "Other" },
+      message: { message_id: 6, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "c:abcdefghijklmnopqrstuv",
+    },
+  }), bound, async () => { sent = true; });
+  assert.equal(response.status, 200);
+  assert.equal(sent, false);
+  assert.equal(called, false);
+  assert.equal((bound.DB as unknown as FakeDb).receipts.size, 0);
+});
+
 test("only POST /webhook is supported, unknown paths expose no owner details", async () => {
   const get = new Request("https://bot.example.test/health");
   const response = await handleTelegramWebhook(get, env(), async () => {

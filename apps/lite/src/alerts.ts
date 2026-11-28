@@ -47,6 +47,41 @@ export async function telegramAlertsEnabled(env: Env): Promise<boolean> {
   return row?.enabled === 1;
 }
 
+export async function setTelegramAlertsAtEpoch(
+  env: Env,
+  enabled: boolean,
+  expectedEpoch: number,
+  at: string,
+): Promise<"updated" | "unchanged" | "conflict" | "ambiguous"> {
+  const next = enabled ? 1 : 0;
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE owner_alert_preference
+       SET enabled = ?, epoch = epoch + 1, updated_at = ?
+       WHERE id = 1 AND epoch = ? AND enabled != ?`,
+    ).bind(next, at, expectedEpoch, next),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE changes() = 1 AND ? = 0 AND status = 'queued'`,
+    ).bind(at, next),
+  ]);
+  const writes = results[0]?.meta?.changes;
+  if (writes === 1) {
+    return "updated";
+  }
+  if (writes !== 0) {
+    return "ambiguous";
+  }
+  const row = await env.DB.prepare(
+    "SELECT enabled, epoch FROM owner_alert_preference WHERE id = 1",
+  ).first<{ enabled: number; epoch: number }>();
+  if (row && row.epoch === expectedEpoch && row.enabled === next) {
+    return "unchanged";
+  }
+  return "conflict";
+}
+
 export async function setTelegramAlerts(env: Env, enabled: boolean, at: string): Promise<void> {
   if (enabled) {
     await env.DB.prepare(

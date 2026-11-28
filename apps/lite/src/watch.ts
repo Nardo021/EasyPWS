@@ -413,6 +413,173 @@ export async function setTarget(env: Env, id: string, targetPrice: number): Prom
   return (result.meta.changes ?? 0) > 0;
 }
 
+export type GuardedWrite = "updated" | "unchanged" | "conflict" | "ambiguous";
+
+function changed(result: { meta?: { changes?: number } } | undefined): number | null {
+  const changes = result?.meta?.changes;
+  return typeof changes === "number" ? changes : null;
+}
+
+export async function setStatusAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  status: "active" | "paused",
+): Promise<GuardedWrite> {
+  const at = new Date().toISOString();
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE watched_products
+       SET monitoring_status = ?, revision = revision + 1
+       WHERE id = ? AND revision = ? AND monitoring_status != ?`,
+    ).bind(status, id, expectedRevision, status),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE changes() = 1 AND ? = 'paused' AND status = 'queued' AND transition_id IN (
+         SELECT id FROM price_transitions WHERE product_id = ?
+       )`,
+    ).bind(at, status, id),
+  ]);
+  const writes = changed(results[0]);
+  if (writes === 1) {
+    return "updated";
+  }
+  if (writes !== 0) {
+    return "ambiguous";
+  }
+  const row = await env.DB.prepare(
+    "SELECT monitoring_status, revision FROM watched_products WHERE id = ?",
+  ).bind(id).first<{ monitoring_status: string; revision: number }>();
+  if (row && row.revision === expectedRevision && row.monitoring_status === status) {
+    return "unchanged";
+  }
+  return "conflict";
+}
+
+export async function setTargetAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  targetPrice: number | null,
+): Promise<GuardedWrite> {
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE watched_products
+       SET target_price = ?, revision = revision + 1
+       WHERE id = ? AND revision = ?
+         AND NOT ((? IS NULL AND target_price IS NULL) OR target_price = ?)`,
+    ).bind(targetPrice, id, expectedRevision, targetPrice, targetPrice),
+  ]);
+  const writes = changed(results[0]);
+  if (writes === 1) {
+    return "updated";
+  }
+  if (writes !== 0) {
+    return "ambiguous";
+  }
+  const row = await env.DB.prepare(
+    "SELECT target_price, revision FROM watched_products WHERE id = ?",
+  ).bind(id).first<{ target_price: number | null; revision: number }>();
+  if (row && row.revision === expectedRevision && sameTarget(row.target_price, targetPrice)) {
+    return "unchanged";
+  }
+  return "conflict";
+}
+
+function sameTarget(stored: number | null, next: number | null): boolean {
+  if (stored === null || next === null) {
+    return stored === next;
+  }
+  return stored === next;
+}
+
+export async function removeItemAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+): Promise<"removed" | "conflict" | "ambiguous"> {
+  const at = new Date().toISOString();
+  const results = await env.DB.batch([
+    env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE changes() = 1 AND status = 'queued' AND transition_id IN (
+         SELECT id FROM price_transitions WHERE product_id = ?
+       )`,
+    ).bind(at, id),
+    env.DB.prepare("DELETE FROM price_observations WHERE changes() = 1 AND product_id = ?").bind(id),
+    env.DB.prepare("DELETE FROM alert_events WHERE changes() = 1 AND product_id = ?").bind(id),
+  ]);
+  const writes = changed(results[0]);
+  if (writes === 1) {
+    return "removed";
+  }
+  if (writes === 0) {
+    return "conflict";
+  }
+  return "ambiguous";
+}
+
+export async function insertWatchedOnly(
+  env: Env,
+  product: MappedOmkarProduct,
+  copy: { sourceLabel: string; priceNote: string },
+  at: string,
+): Promise<"committed" | "conflict" | "ambiguous"> {
+  const id = crypto.randomUUID();
+  const price = usablePrice(product);
+  if (price === null) {
+    return "conflict";
+  }
+  const results = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO watched_products (
+        id, retailer_product_id, store_id, name, brand, size, product_url, image_url,
+        current_price, regular_price, promotion_type, promotion_kind, in_stock, availability_known,
+        source_label, price_note, source_timestamp, retrieved_at, target_price, monitoring_status,
+        notification_eligible, created_at, revision
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0)
+      ON CONFLICT(retailer_product_id, store_id) DO NOTHING`,
+    ).bind(
+      id,
+      product.retailerProductId,
+      COLES_MARRICKVILLE_STORE_ID,
+      product.name,
+      product.brand,
+      product.size,
+      product.productUrl,
+      product.imageUrl,
+      price,
+      product.regularPrice,
+      product.promotionType,
+      product.promotionKind,
+      product.inStock ? 1 : 0,
+      product.availabilityKnown ? 1 : 0,
+      copy.sourceLabel,
+      copy.priceNote,
+      product.sourceTimestamp,
+      at,
+      at,
+    ),
+    env.DB.prepare(
+      `INSERT INTO price_observations (product_id, observed_at, price, regular_price, promotion_type)
+       SELECT ?, ?, ?, ?, ?
+       WHERE changes() = 1
+         AND EXISTS (SELECT 1 FROM watched_products WHERE id = ?)`,
+    ).bind(id, at, price, product.regularPrice, product.promotionType, id),
+  ]);
+  const writes = changed(results[0]);
+  if (writes === 1) {
+    return "committed";
+  }
+  if (writes === 0) {
+    return "conflict";
+  }
+  return "ambiguous";
+}
+
 export async function history(env: Env, id: string): Promise<{ observedAt: string; price: number; regularPrice?: number; promotionType: string }[]> {
   const rows = await env.DB.prepare(
     `SELECT observed_at, price, regular_price, promotion_type
