@@ -3,7 +3,7 @@ import type { MappedOmkarProduct } from "@easypws/adapters/omkar";
 import { setTelegramAlertsAtEpoch } from "./alerts.js";
 import { detailsReported, HttpError, omkarMode, sourceCopy, type Env } from "./catalogue.js";
 import { commitWatchedPrice } from "./commit.js";
-import { managementFenceOpen, type ManagementFence } from "./fence.js";
+import { DB_NOW_SQL, dbNowPlus, managementFenceOpen, setAuthoritativeClock, type ManagementFence } from "./fence.js";
 import { monitorUsage, sydneyDay } from "./monitor.js";
 import {
   claimTelegramIdentity,
@@ -19,10 +19,7 @@ import {
   setTargetAtRevision,
 } from "./watch.js";
 
-const CONFIRM_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING = 8;
-const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const ABANDON_MS = 15 * 60 * 1000;
 const MAX_TEXT = 3500;
 const PRODUCT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const INSPECT = "结果不确定。请先查看当前收藏、提醒和今日次数，不要重复确认。没有自动重试。";
@@ -188,31 +185,31 @@ function aud(value: number): string {
   return `AUD ${value.toFixed(2)}`;
 }
 
-async function sweep(env: Env, now: Date): Promise<void> {
-  const at = now.toISOString();
-  const keepAfter = new Date(now.getTime() - RETENTION_MS).toISOString();
-  const abandonBefore = new Date(now.getTime() - ABANDON_MS).toISOString();
+async function sweep(env: Env, now: Date, testClock = false): Promise<void> {
+  if (testClock) {
+    await setAuthoritativeClock(env, now.toISOString());
+  }
   await env.DB.batch([
     env.DB.prepare(
       `UPDATE telegram_management_intents
-       SET status = 'expired', outcome = 'expired', finished_at = ?
-       WHERE status = 'pending' AND expires_at <= ?`,
-    ).bind(at, at),
+       SET status = 'expired', outcome = 'expired', finished_at = ${DB_NOW_SQL}
+       WHERE status = 'pending' AND expires_at <= ${DB_NOW_SQL}`,
+    ),
     env.DB.prepare(
       `UPDATE telegram_management_intents
-       SET status = 'unknown', outcome = 'abandoned', finished_at = ?
+       SET status = 'unknown', outcome = 'abandoned', finished_at = ${DB_NOW_SQL}
        WHERE status IN ('claimed', 'unknown')
          AND finished_at IS NULL
          AND (
-           (execution_deadline IS NOT NULL AND execution_deadline <= ?)
-           OR (execution_deadline IS NULL AND COALESCE(claimed_at, created_at) <= ?)
+           (execution_deadline IS NOT NULL AND execution_deadline <= ${DB_NOW_SQL})
+           OR (execution_deadline IS NULL AND COALESCE(claimed_at, created_at) <= ${dbNowPlus("-15 minutes")})
          )`,
-    ).bind(at, at, abandonBefore),
+    ),
     env.DB.prepare(
       `DELETE FROM telegram_management_intents
        WHERE status IN ('confirmed', 'cancelled', 'expired', 'conflict', 'failed', 'rejected', 'unknown')
-         AND finished_at IS NOT NULL AND finished_at < ?`,
-    ).bind(keepAfter),
+         AND finished_at IS NOT NULL AND finished_at < ${dbNowPlus("-7 days")}`,
+    ),
   ]);
 }
 
@@ -221,21 +218,18 @@ async function insertIntent(
   tokenDigest: string,
   payload: Payload,
   expected: { productId: string | null; revision: number | null; epoch: number | null },
-  now: Date,
 ): Promise<"inserted" | "full" | "ambiguous"> {
   const encoded = JSON.stringify(payload);
-  const at = now.toISOString();
-  const expires = new Date(now.getTime() + CONFIRM_TTL_MS).toISOString();
   const result = await env.DB.prepare(
     `INSERT INTO telegram_management_intents (
       token_digest, operation, argument_digest, payload, store_id,
       expected_product_id, expected_revision, expected_consent_epoch,
       status, created_at, expires_at
     )
-    SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ${DB_NOW_SQL}, ${dbNowPlus("+5 minutes")}
     WHERE (
       SELECT COUNT(*) FROM telegram_management_intents
-      WHERE status = 'pending' AND expires_at > ?
+      WHERE status = 'pending' AND expires_at > ${DB_NOW_SQL}
     ) < ?`,
   ).bind(
     tokenDigest,
@@ -246,9 +240,6 @@ async function insertIntent(
     expected.productId,
     expected.revision,
     expected.epoch,
-    at,
-    expires,
-    at,
     MAX_PENDING,
   ).run();
   const writes = changesOf(result);
@@ -274,13 +265,14 @@ async function openIntent(
   expected: { productId: string | null; revision: number | null; epoch: number | null },
   text: string,
   now: Date,
+  testClock = false,
 ): Promise<ManagementReply> {
-  await sweep(env, now);
+  await sweep(env, now, testClock);
   const token = newToken();
   if (!validToken(token)) {
     return unknownReply();
   }
-  const inserted = await insertIntent(env, await digest(token), payload, expected, now);
+  const inserted = await insertIntent(env, await digest(token), payload, expected);
   if (inserted !== "inserted") {
     return inserted === "full"
       ? reply("rejected", "待确认的操作已满。没有创建新的确认，也没有请求价格源。")
@@ -308,6 +300,7 @@ async function prepareProduct(
   operation: ProductPayload["operation"],
   argument: string,
   now: Date,
+  testClock = false,
 ): Promise<ManagementReply> {
   const parts = argument.split(/\s+/).filter((part) => part.length > 0);
   let skuText: string;
@@ -350,7 +343,7 @@ async function prepareProduct(
     productId: row.id,
     revision: row.revision,
     epoch: null,
-  }, lines, now);
+  }, lines, now, testClock);
 }
 
 function previewLines(payload: ProductPayload, status: string, same: boolean): string {
@@ -379,7 +372,7 @@ function previewLines(payload: ProductPayload, status: string, same: boolean): s
   }
 }
 
-async function prepareAdd(env: Env, argument: string, now: Date): Promise<ManagementReply> {
+async function prepareAdd(env: Env, argument: string, now: Date, testClock = false): Promise<ManagementReply> {
   const sku = addSku(argument);
   if (!sku) {
     return reply("invalid", "请提供一个数字 SKU 或 Coles 商品链接。没有请求价格源。");
@@ -392,10 +385,10 @@ async function prepareAdd(env: Env, argument: string, now: Date): Promise<Manage
     productId: null,
     revision: null,
     epoch: null,
-  }, `将把 SKU ${sku} 加入门店 ${COLES_MARRICKVILLE_STORE_ID} 的收藏。确认时最多查询一次商品详情，并占用今日一次未缓存额度，失败也计入且不退回。如果确认前已经有人加入，会停止而不会覆盖。初次加入不会制造降价提醒。`, now);
+  }, `将把 SKU ${sku} 加入门店 ${COLES_MARRICKVILLE_STORE_ID} 的收藏。确认时最多查询一次商品详情，并占用今日一次未缓存额度，失败也计入且不退回。如果确认前已经有人加入，会停止而不会覆盖。初次加入不会制造降价提醒。`, now, testClock);
 }
 
-async function prepareAlerts(env: Env, argument: string, now: Date): Promise<ManagementReply> {
+async function prepareAlerts(env: Env, argument: string, now: Date, testClock = false): Promise<ManagementReply> {
   if (argument !== "on" && argument !== "off") {
     return reply("invalid", "用法是 /alerts、/alerts on 或 /alerts off。没有修改提醒。");
   }
@@ -418,10 +411,10 @@ async function prepareAlerts(env: Env, argument: string, now: Date): Promise<Man
     productId: null,
     revision: null,
     epoch: row.epoch,
-  }, text, now);
+  }, text, now, testClock);
 }
 
-export async function prepareManagement(env: Env, input: unknown, now = new Date()): Promise<ManagementReply> {
+export async function prepareManagement(env: Env, input: unknown, now?: Date): Promise<ManagementReply> {
   if (!isRecord(input)) {
     return reply("invalid", "管理参数无法使用。没有请求价格源。");
   }
@@ -438,19 +431,21 @@ export async function prepareManagement(env: Env, input: unknown, now = new Date
   if (argument.length > 300) {
     return reply("invalid", "参数过长。没有请求价格源，也没有修改收藏。");
   }
+  const at = now ?? new Date();
+  const testClock = now !== undefined;
   try {
-    await sweep(env, now);
+    await sweep(env, at, testClock);
     switch (operation) {
       case "add":
-        return await prepareAdd(env, argument, now);
+        return await prepareAdd(env, argument, at, testClock);
       case "remove":
       case "target":
       case "pause":
       case "resume":
       case "refresh":
-        return await prepareProduct(env, operation, argument, now);
+        return await prepareProduct(env, operation, argument, at, testClock);
       case "alerts":
-        return await prepareAlerts(env, argument, now);
+        return await prepareAlerts(env, argument, at, testClock);
       default:
         return reply("invalid", "不支持这个管理操作。没有请求价格源。");
     }
@@ -550,18 +545,22 @@ function terminalReply(row: IntentRow): ManagementReply {
   }
 }
 
-async function claimIntent(env: Env, tokenDigest: string, now: Date): Promise<IntentRow | ManagementReply> {
-  const claimedAt = now.toISOString();
+async function claimIntent(
+  env: Env,
+  tokenDigest: string,
+  now: Date,
+  testClock = false,
+): Promise<IntentRow | ManagementReply> {
+  if (testClock) {
+    await setAuthoritativeClock(env, now.toISOString());
+  }
   const claimed = await env.DB.prepare(
     `UPDATE telegram_management_intents
-     SET status = 'claimed', claimed_at = ?, execution_deadline = ?
-     WHERE token_digest = ? AND status = 'pending' AND expires_at > ?`,
-  ).bind(
-    claimedAt,
-    new Date(now.getTime() + ABANDON_MS).toISOString(),
-    tokenDigest,
-    claimedAt,
-  ).run();
+     SET status = 'claimed',
+         claimed_at = ${DB_NOW_SQL},
+         execution_deadline = ${dbNowPlus("+15 minutes")}
+     WHERE token_digest = ? AND status = 'pending' AND expires_at > ${DB_NOW_SQL}`,
+  ).bind(tokenDigest).run();
   const writes = changesOf(claimed);
   const row = await readIntent(env, tokenDigest);
   if (!row) {
@@ -610,8 +609,8 @@ function evidenceLine(product: MappedOmkarProduct, retrievedAt: Date, assessedAt
   return `检索时间 ${retrievedAt.toISOString()}。来源时间 ${source}。${age}。来源新鲜度是未知，不是 Coles 官方核验价。`;
 }
 
-function fenceAt(tokenDigest: string, operation: string, now: Date): ManagementFence {
-  return { tokenDigest, operation, now: now.toISOString() };
+function fenceAt(tokenDigest: string, operation: string): ManagementFence {
+  return { tokenDigest, operation };
 }
 
 function finitePrice(product: MappedOmkarProduct): number | null {
@@ -629,7 +628,8 @@ async function loadQuote(
   clock: () => Date,
 ): Promise<LoadedQuote | ManagementReply> {
   const quotaAt = clock();
-  if (!(await managementFenceOpen(env, fenceAt(tokenDigest, operation, quotaAt)))) {
+  const admission = fenceAt(tokenDigest, operation);
+  if (!(await managementFenceOpen(env, admission))) {
     return unknownReply();
   }
   if (omkarMode(env) !== "live") {
@@ -637,9 +637,16 @@ async function loadQuote(
     return reply("rejected", "已拒绝示例价格。没有把它写入收藏。");
   }
   const requestKey = await digest(`easypws-manage:${tokenDigest}`);
-  let identity: "claimed" | "replay" | "mismatch" | "ambiguous";
+  let identity: "claimed" | "replay" | "mismatch" | "ambiguous" | "fenced";
   try {
-    identity = await claimTelegramIdentity(env, requestKey, operation, await digest(`${operation}|${sku}`), quotaAt);
+    identity = await claimTelegramIdentity(
+      env,
+      requestKey,
+      operation,
+      await digest(`${operation}|${sku}`),
+      quotaAt,
+      admission,
+    );
   } catch {
     return unknownReply();
   }
@@ -647,9 +654,9 @@ async function loadQuote(
     await finishIntent(env, tokenDigest, "unknown", identity, quotaAt);
     return unknownReply();
   }
-  let gate: "reserved" | "replay" | "quota" | "ambiguous";
+  let gate: "reserved" | "replay" | "quota" | "ambiguous" | "fenced";
   try {
-    gate = await reserveTelegramAttempt(env, requestKey, operation, quotaAt);
+    gate = await reserveTelegramAttempt(env, requestKey, operation, quotaAt, admission);
   } catch {
     return unknownReply();
   }
@@ -661,8 +668,9 @@ async function loadQuote(
     await finishIntent(env, tokenDigest, "unknown", gate, quotaAt);
     return unknownReply();
   }
-  const admitAt = clock();
-  if (!(await managementFenceOpen(env, fenceAt(tokenDigest, operation, admitAt)))) {
+  // The reservation insert is the admission point. This later read can still stop
+  // the provider call. It is not one transaction with that external HTTP request.
+  if (!(await managementFenceOpen(env, admission))) {
     return unknownReply();
   }
   try {
@@ -755,7 +763,7 @@ async function confirmAdd(
     loaded.product,
     sourceCopy(true),
     loaded.retrievedAt.toISOString(),
-    fenceAt(tokenDigest, "add", assessedAt),
+    fenceAt(tokenDigest, "add"),
   );
   if (inserted === "fenced") {
     await finishIntent(env, tokenDigest, "unknown", "fenced", assessedAt);
@@ -841,7 +849,7 @@ async function confirmRefresh(
     at: loaded.retrievedAt.toISOString(),
     observationKey: crypto.randomUUID(),
     day: sydneyDay(loaded.quotaAt),
-  }, fenceAt(tokenDigest, "refresh", assessedAt));
+  }, fenceAt(tokenDigest, "refresh"));
   if (outcome === "fenced") {
     await finishIntent(env, tokenDigest, "unknown", "fenced", assessedAt);
     return unknownReply();
@@ -867,7 +875,7 @@ async function confirmStored(
     return confirmRefresh(env, payload, tokenDigest, claimAt, clock);
   }
   const decisionAt = clock();
-  const fence = fenceAt(tokenDigest, payload.operation, decisionAt);
+  const fence = fenceAt(tokenDigest, payload.operation);
   if (payload.operation === "remove") {
     const removed = await removeItemAtRevision(env, payload.productId, payload.revision, fence);
     if (removed === "fenced") {
@@ -934,7 +942,7 @@ async function confirmAlerts(env: Env, payload: AlertPayload, tokenDigest: strin
     payload.enabled,
     payload.epoch,
     now.toISOString(),
-    fenceAt(tokenDigest, "alerts", now),
+    fenceAt(tokenDigest, "alerts"),
   );
   if (updated === "fenced") {
     await finishIntent(env, tokenDigest, "unknown", "fenced", now);
@@ -953,7 +961,9 @@ async function confirmAlerts(env: Env, payload: AlertPayload, tokenDigest: strin
     : unknownReply();
 }
 
-export async function confirmManagement(env: Env, input: unknown, now: Clock = () => new Date()): Promise<ManagementReply> {
+export async function confirmManagement(env: Env, input: unknown, now?: Clock): Promise<ManagementReply> {
+  const clockSource = now ?? (() => new Date());
+  const testClock = now !== undefined;
   const token = oneToken(input);
   if (token === null) {
     return reply("invalid", "确认码无法使用。没有请求价格源，也没有修改收藏。");
@@ -962,9 +972,9 @@ export async function confirmManagement(env: Env, input: unknown, now: Clock = (
   let claimed: IntentRow | ManagementReply;
   let claimAt: Date;
   try {
-    await sweep(env, instant(now));
-    claimAt = instant(now);
-    claimed = await claimIntent(env, tokenDigest, claimAt);
+    await sweep(env, instant(clockSource), testClock);
+    claimAt = instant(clockSource);
+    claimed = await claimIntent(env, tokenDigest, claimAt, testClock);
   } catch {
     return unknownReply();
   }
@@ -973,7 +983,7 @@ export async function confirmManagement(env: Env, input: unknown, now: Clock = (
   }
   const payload = parsePayload(claimed.payload);
   const digestMatches = payload !== null && await digest(claimed.payload) === claimed.argument_digest;
-  const clock = () => instant(now);
+  const clock = () => instant(clockSource);
   if (!payload || !digestMatches || claimed.store_id !== COLES_MARRICKVILLE_STORE_ID) {
     await finishIntent(env, tokenDigest, "unknown", "payload", claimAt);
     return unknownReply();
@@ -1018,19 +1028,24 @@ export async function confirmManagement(env: Env, input: unknown, now: Clock = (
   }
 }
 
-export async function cancelManagement(env: Env, input: unknown, now: Clock = () => new Date()): Promise<ManagementReply> {
+export async function cancelManagement(env: Env, input: unknown, now?: Clock): Promise<ManagementReply> {
+  const clockSource = now ?? (() => new Date());
+  const testClock = now !== undefined;
   const token = oneToken(input);
   if (token === null) {
     return reply("invalid", "确认码无法使用。没有请求价格源，也没有修改收藏。");
   }
   try {
-    await sweep(env, instant(now));
-    const cancelAt = instant(now);
+    await sweep(env, instant(clockSource), testClock);
+    const cancelAt = instant(clockSource);
+    if (testClock) {
+      await setAuthoritativeClock(env, cancelAt.toISOString());
+    }
     const result = await env.DB.prepare(
       `UPDATE telegram_management_intents
-       SET status = 'cancelled', outcome = 'cancelled', finished_at = ?
-       WHERE token_digest = ? AND status = 'pending' AND expires_at > ?`,
-    ).bind(cancelAt.toISOString(), await digest(token), cancelAt.toISOString()).run();
+       SET status = 'cancelled', outcome = 'cancelled', finished_at = ${DB_NOW_SQL}
+       WHERE token_digest = ? AND status = 'pending' AND expires_at > ${DB_NOW_SQL}`,
+    ).bind(await digest(token)).run();
     const writes = changesOf(result);
     if (writes === 1) {
       return reply("cancelled", "已取消。没有修改收藏，也没有请求价格源。");

@@ -1,7 +1,10 @@
 -- Opaque confirmation intents for Telegram management. The raw token is not stored.
 -- Existing watch, observation, alert and query rows are not rewritten.
--- execution_deadline is set once, at claim, to claimed_at plus the 15-minute window.
--- A later business write may proceed only while that claimed intent is still before the deadline.
+-- execution_deadline is set once, at claim, to the database clock plus 15 minutes.
+-- A later write or provider admission may proceed only while that claimed intent is
+-- still strictly before the deadline at database execution time. The exact deadline rejects.
+-- management_clock stays empty in production so statements use SQLite UTC now.
+-- Tests may store one internal row. No RPC writes that clock.
 
 CREATE TABLE IF NOT EXISTS telegram_management_intents (
   token_digest TEXT PRIMARY KEY,
@@ -23,3 +26,8 @@ CREATE TABLE IF NOT EXISTS telegram_management_intents (
 
 CREATE INDEX IF NOT EXISTS telegram_management_intents_pending
   ON telegram_management_intents (status, expires_at);
+
+CREATE TABLE IF NOT EXISTS management_clock (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  now TEXT NOT NULL
+);

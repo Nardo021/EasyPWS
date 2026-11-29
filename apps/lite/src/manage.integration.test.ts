@@ -9,6 +9,7 @@ import { mapOmkarProduct, SOURCE_CURRENT_WINDOW_MS } from "@easypws/adapters";
 import { setTelegramAlerts, setTelegramAlertsAtEpoch } from "./alerts.js";
 import type { Env } from "./catalogue.js";
 import { commitWatchedPrice } from "./commit.js";
+import { DB_NOW_SQL, setAuthoritativeClock, type ManagementFence } from "./fence.js";
 import {
   cancelManagement,
   confirmManagement,
@@ -16,7 +17,7 @@ import {
   readManagementStatus,
 } from "./manage.js";
 import { sydneyDay } from "./monitor.js";
-import { runPriceQuery } from "./query.js";
+import { reserveTelegramAttempt, runPriceQuery } from "./query.js";
 import {
   insertWatchedOnly,
   removeItemAtRevision,
@@ -1133,18 +1134,17 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
        VALUES ('fence-transition', 'queued', 1, ?, ?)`,
     ).bind(NOW.toISOString(), NOW.toISOString()).run();
     const future = new Date(NOW.getTime() + 60_000).toISOString();
-    const closed = { tokenDigest: "closed-intent", operation: "target", now: NOW.toISOString() };
+    await setAuthoritativeClock(env, NOW.toISOString());
+    const closed = { tokenDigest: "closed-intent", operation: "target" };
     await plantIntent(local.db, "closed-intent", "target", "unknown", future);
     assert.equal(await setTargetAtRevision(env, guardedId, 0, 9, closed), "fenced");
     assert.equal(await setStatusAtRevision(env, guardedId, 0, "paused", {
       tokenDigest: "closed-intent",
       operation: "pause",
-      now: NOW.toISOString(),
     }), "fenced");
     assert.equal(await removeItemAtRevision(env, guardedId, 0, {
       tokenDigest: "closed-intent",
       operation: "remove",
-      now: NOW.toISOString(),
     }), "fenced");
     const mapped = mapOmkarProduct({ ...milk(3.3), id: 450 }, "450", NOW.toISOString());
     assert.equal(mapped.ok, true);
@@ -1155,7 +1155,6 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
       }, NOW.toISOString(), {
         tokenDigest: "closed-intent",
         operation: "add",
-        now: NOW.toISOString(),
       }), "fenced");
     }
     assert.equal(await commitWatchedPrice(env, {
@@ -1186,12 +1185,10 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
     }, {
       tokenDigest: "closed-intent",
       operation: "refresh",
-      now: NOW.toISOString(),
     }), "fenced");
     assert.equal(await setTelegramAlertsAtEpoch(env, true, 1, NOW.toISOString(), {
       tokenDigest: "closed-intent",
       operation: "alerts",
-      now: NOW.toISOString(),
     }), "fenced");
     const guarded = await local.db.prepare(
       "SELECT monitoring_status, revision, current_price, target_price FROM watched_products WHERE id = ?",
@@ -1223,17 +1220,14 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
     assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
       tokenDigest: "past-deadline",
       operation: "target",
-      now: NOW.toISOString(),
     }), "fenced");
     assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
       tokenDigest: "null-deadline",
       operation: "target",
-      now: NOW.toISOString(),
     }), "fenced");
     assert.equal(await setTargetAtRevision(env, variantId, 0, 8, {
       tokenDigest: "wrong-operation",
       operation: "target",
-      now: NOW.toISOString(),
     }), "fenced");
     assert.equal((await local.db.prepare(
       "SELECT revision, target_price FROM watched_products WHERE id = ?",
@@ -1245,7 +1239,6 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
     assert.equal(await setTargetAtRevision(env, openId, 0, 3, {
       tokenDigest: "open-target",
       operation: "target",
-      now: NOW.toISOString(),
     }), "updated");
     assert.equal((await local.db.prepare(
       "SELECT target_price, revision FROM watched_products WHERE id = ?",
@@ -1256,7 +1249,6 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
     assert.equal(await setTelegramAlertsAtEpoch(env, false, 2, NOW.toISOString(), {
       tokenDigest: "closed-intent",
       operation: "alerts",
-      now: NOW.toISOString(),
     }), "fenced");
     const stillOn = await local.db.prepare(
       "SELECT enabled, epoch FROM owner_alert_preference WHERE id = 1",
@@ -1265,6 +1257,350 @@ test("R2 fences a resumed claim and an ambiguous finish", { timeout: 180000 }, a
     assert.equal(stillOn?.epoch, 2);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'queued'"), 1);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM commit_tokens"), 0);
+  } finally {
+    fetched.restore();
+    await local.dispose();
+  }
+});
+
+function controlDb(
+  db: D1Database,
+  hooks: {
+    beforeRun?: (sql: string) => Promise<void>;
+    afterRun?: (sql: string) => Promise<void>;
+    beforeBatch?: (sql: string[]) => Promise<void>;
+  },
+): D1Database {
+  const inner = new WeakMap<object, D1PreparedStatement>();
+  const sqlOf = new WeakMap<object, string>();
+  const wrap = (sql: string, statement: D1PreparedStatement): D1PreparedStatement => {
+    const proxy = new Proxy(statement, {
+      get(target, prop, receiver) {
+        if (prop === "bind") {
+          return (...args: unknown[]) => wrap(sql, target.bind(...(args as never[])));
+        }
+        if (prop === "run") {
+          return async () => {
+            if (hooks.beforeRun) {
+              await hooks.beforeRun(sql);
+            }
+            const result = await target.run();
+            if (hooks.afterRun) {
+              await hooks.afterRun(sql);
+            }
+            return result;
+          };
+        }
+        const value: unknown = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    inner.set(proxy, statement);
+    sqlOf.set(proxy, sql);
+    return proxy as D1PreparedStatement;
+  };
+  return {
+    prepare(sql: string) {
+      return wrap(sql, db.prepare(sql));
+    },
+    batch(statements: D1PreparedStatement[]) {
+      const sql = statements.map((statement) => sqlOf.get(statement) ?? "");
+      const run = async () => {
+        if (hooks.beforeBatch) {
+          await hooks.beforeBatch(sql);
+        }
+        return db.batch(statements.map((statement) => inner.get(statement) ?? statement));
+      };
+      return run();
+    },
+    exec(sql: string) {
+      return db.exec(sql);
+    },
+  } as D1Database;
+}
+
+test("R3 uses the database clock and admits provider attempts atomically", { timeout: 180000 }, async () => {
+  const local = await localD1("r3-clock");
+  const fetched = mockOmkar(milk());
+  const env = envOf(local.db);
+  const deadline = "2026-11-28T04:00:00.000Z";
+  const stale = "2026-11-28T03:59:59.999Z";
+  const executed = "2026-11-28T04:00:01.000Z";
+  const guardedId = "51151151-1511-4511-8511-511511511511";
+  const validId = "51251251-2512-4512-8512-512512512512";
+  try {
+    const format = await local.db.prepare(
+      `SELECT ${DB_NOW_SQL} AS wall,
+              strftime('%Y-%m-%dT%H:%M:%fZ', '2026-11-28T02:00:00.000Z', '+15 minutes') AS plus,
+              ('2026-11-28T04:00:00.000Z' > '2026-11-28T04:00:00.000Z') AS exact,
+              ('2026-11-28T04:00:00.000Z' > '2026-11-28T03:59:59.999Z') AS after`,
+    ).first<{ wall: string; plus: string; exact: number; after: number }>();
+    assert.match(format?.wall ?? "", /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    assert.equal(format?.plus, "2026-11-28T02:15:00.000Z");
+    assert.equal(Number(format?.exact), 0);
+    assert.equal(Number(format?.after), 1);
+
+    await watchProduct(local.db, guardedId, "511", 5.5);
+    await watchProduct(local.db, validId, "512", 5.5);
+    await local.db.prepare(
+      `INSERT INTO price_transitions (
+        id, observation_key, product_id, store_id, product_name, product_url,
+        previous_price, price, price_drop, target_crossed, observed_at, created_at
+      ) VALUES ('r3-transition', 'r3-transition', ?, '4166', 'Fence', 'https://www.coles.com.au/product/511',
+        6, 5.5, 1, 0, ?, ?)`,
+    ).bind(guardedId, NOW.toISOString(), NOW.toISOString()).run();
+    await local.db.prepare(
+      `INSERT INTO notification_outbox (transition_id, status, consent_epoch, created_at, updated_at)
+       VALUES ('r3-transition', 'queued', 1, ?, ?)`,
+    ).bind(NOW.toISOString(), NOW.toISOString()).run();
+    await local.db.prepare(
+      "INSERT INTO alert_events (id, product_id, kind, price, dedupe_key, created_at) VALUES ('r3-event', ?, 'price_drop', 5.5, 'r3-event', ?)",
+    ).bind(guardedId, NOW.toISOString()).run();
+    const mapped = mapOmkarProduct({ ...milk(3.3), id: 650 }, "650", NOW.toISOString());
+    assert.equal(mapped.ok, true);
+    if (!mapped.ok) {
+      return;
+    }
+    const guarded = mapped.product;
+
+    async function effects() {
+      const guardedRow = await local.db.prepare(
+        "SELECT revision, monitoring_status, target_price FROM watched_products WHERE id = ?",
+      ).bind(guardedId).first<{
+        revision: number;
+        monitoring_status: string;
+        target_price: number | null;
+      }>();
+      return {
+        products: await count(local.db, "SELECT COUNT(*) AS n FROM watched_products"),
+        observations: await count(local.db, "SELECT COUNT(*) AS n FROM price_observations"),
+        events: await count(local.db, "SELECT COUNT(*) AS n FROM alert_events"),
+        outbox: await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox"),
+        queued: await count(local.db, "SELECT COUNT(*) AS n FROM notification_outbox WHERE status = 'queued'"),
+        reservations: await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"),
+        tokens: await count(local.db, "SELECT COUNT(*) AS n FROM commit_tokens"),
+        revision: guardedRow?.revision,
+        status: guardedRow?.monitoring_status,
+        target: guardedRow?.target_price,
+      };
+    }
+
+    async function rejectSeven(db: D1Database, label: string): Promise<void> {
+      const target = envOf(db);
+      const attempts: Array<[string, () => Promise<string>]> = [
+        ["target", () => setTargetAtRevision(target, guardedId, 0, 9, fence(`${label}-target`, "target")).then(String)],
+        ["pause", () => setStatusAtRevision(target, guardedId, 0, "paused", fence(`${label}-pause`, "pause")).then(String)],
+        ["resume", () => setStatusAtRevision(target, guardedId, 0, "active", fence(`${label}-resume`, "resume")).then(String)],
+        ["remove", () => removeItemAtRevision(target, guardedId, 0, fence(`${label}-remove`, "remove")).then(String)],
+        ["add", () => insertWatchedOnly(target, guarded, {
+          sourceLabel: "Omkar Hosted API",
+          priceNote: "note",
+        }, NOW.toISOString(), fence(`${label}-add`, "add")).then(String)],
+        ["refresh", () => commitWatchedPrice(target, {
+          productId: guardedId,
+          storeId: "4166",
+          name: "Fence",
+          brand: null,
+          size: null,
+          productUrl: "https://www.coles.com.au/product/511",
+          imageUrl: null,
+          previousPrice: 5.5,
+          price: 4,
+          regularPrice: 6,
+          promotionType: "none",
+          promotionKind: "regular",
+          inStock: true,
+          availabilityKnown: true,
+          sourceLabel: "Omkar Hosted API",
+          priceNote: "note",
+          sourceTimestamp: NOW.toISOString(),
+          targetPrice: null,
+          expectedRevision: 0,
+          countAttempt: false,
+          live: true,
+          at: NOW.toISOString(),
+          observationKey: `${label}-observation`,
+          day: "2026-11-28",
+        }, fence(`${label}-refresh`, "refresh")).then(String)],
+        ["alerts", () => setTelegramAlertsAtEpoch(target, true, 1, NOW.toISOString(), fence(`${label}-alerts`, "alerts")).then(String)],
+      ];
+      for (const [operation, run] of attempts) {
+        await plantIntent(local.db, `${label}-${operation}`, operation, label === "swept" ? "unknown" : "claimed", deadline);
+        assert.equal(await run(), "fenced", operation);
+      }
+    }
+
+    function fence(tokenDigest: string, operation: string): ManagementFence {
+      return { tokenDigest, operation };
+    }
+
+    await setAuthoritativeClock(env, stale);
+    await plantIntent(local.db, "valid-target", "target", "claimed", deadline);
+    assert.equal(await setTargetAtRevision(env, validId, 0, 3, fence("valid-target", "target")), "updated");
+    assert.equal((await local.db.prepare(
+      "SELECT revision FROM watched_products WHERE id = ?",
+    ).bind(validId).first<{ revision: number }>())?.revision, 1);
+
+    const before = await effects();
+    await setAuthoritativeClock(env, deadline);
+    await rejectSeven(local.db, "exact");
+    assert.deepEqual(await effects(), before);
+
+    let armStale = false;
+    const staleDb = controlDb(local.db, {
+      beforeBatch: async (sql) => {
+        if (!armStale || !sql.some((item) => item.includes("INSERT INTO commit_tokens"))) {
+          return;
+        }
+        armStale = false;
+        await setAuthoritativeClock(env, executed);
+      },
+    });
+    for (const operation of ["target", "pause", "resume", "remove", "add", "refresh", "alerts"]) {
+      await setAuthoritativeClock(env, stale);
+      armStale = true;
+      await plantIntent(local.db, `stale-${operation}`, operation, "claimed", deadline);
+    }
+    const staleAttempts: Array<[string, () => Promise<string>]> = [
+      ["target", () => setTargetAtRevision(envOf(staleDb), guardedId, 0, 8, fence("stale-target", "target")).then(String)],
+      ["pause", () => setStatusAtRevision(envOf(staleDb), guardedId, 0, "paused", fence("stale-pause", "pause")).then(String)],
+      ["resume", () => setStatusAtRevision(envOf(staleDb), guardedId, 0, "active", fence("stale-resume", "resume")).then(String)],
+      ["remove", () => removeItemAtRevision(envOf(staleDb), guardedId, 0, fence("stale-remove", "remove")).then(String)],
+      ["add", () => insertWatchedOnly(envOf(staleDb), guarded, {
+        sourceLabel: "Omkar Hosted API",
+        priceNote: "note",
+      }, NOW.toISOString(), fence("stale-add", "add")).then(String)],
+      ["refresh", () => commitWatchedPrice(envOf(staleDb), {
+        productId: guardedId,
+        storeId: "4166",
+        name: "Fence",
+        brand: null,
+        size: null,
+        productUrl: "https://www.coles.com.au/product/511",
+        imageUrl: null,
+        previousPrice: 5.5,
+        price: 4,
+        regularPrice: 6,
+        promotionType: "none",
+        promotionKind: "regular",
+        inStock: true,
+        availabilityKnown: true,
+        sourceLabel: "Omkar Hosted API",
+        priceNote: "note",
+        sourceTimestamp: NOW.toISOString(),
+        targetPrice: null,
+        expectedRevision: 0,
+        countAttempt: false,
+        live: true,
+        at: NOW.toISOString(),
+        observationKey: "stale-observation",
+        day: "2026-11-28",
+      }, fence("stale-refresh", "refresh")).then(String)],
+      ["alerts", () => setTelegramAlertsAtEpoch(envOf(staleDb), true, 1, NOW.toISOString(), fence("stale-alerts", "alerts")).then(String)],
+    ];
+    for (const [operation, run] of staleAttempts) {
+      await setAuthoritativeClock(env, stale);
+      armStale = true;
+      assert.equal(await run(), "fenced", operation);
+    }
+    assert.deepEqual(await effects(), before);
+
+    await setAuthoritativeClock(env, stale);
+    await rejectSeven(local.db, "swept");
+    assert.deepEqual(await effects(), before);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '650'"), 0);
+    const consent = await local.db.prepare(
+      "SELECT enabled, epoch FROM owner_alert_preference WHERE id = 1",
+    ).first<{ enabled: number; epoch: number }>();
+    assert.equal(consent?.enabled, 0);
+    assert.equal(consent?.epoch, 1);
+
+    const beforeAdmission = fetched.calls();
+    const reservationsBefore = before.reservations;
+    const earlyPreview = await prepareManagement(env, { operation: "add", argument: "651" }, NOW);
+    const earlyToken = await tokenOf(earlyPreview);
+    const earlyDigest = await sha256(earlyToken);
+    let armedEarly = true;
+    const earlyDb = controlDb(local.db, {
+      beforeRun: async (sql) => {
+        if (!armedEarly || !sql.includes("INSERT INTO telegram_query_reservations")) {
+          return;
+        }
+        armedEarly = false;
+        const row = await local.db.prepare(
+          "SELECT execution_deadline, status FROM telegram_management_intents WHERE token_digest = ?",
+        ).bind(earlyDigest).first<{ execution_deadline: string; status: string }>();
+        assert.equal(row?.status, "claimed");
+        assert.equal(row?.execution_deadline, new Date(NOW.getTime() + 15 * 60 * 1000).toISOString());
+        await setAuthoritativeClock(env, row?.execution_deadline ?? deadline);
+      },
+    });
+    const early = await confirmManagement(envOf(earlyDb), { token: earlyToken }, NOW);
+    assert.equal(early.status, "unknown", early.text);
+    assert.match(early.text, /请先查看/);
+    assert.doesNotMatch(early.text, /额度/);
+    assert.equal(fetched.calls(), beforeAdmission);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), reservationsBefore);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '651'"), 0);
+
+    const searchKey = "ab".repeat(32);
+    assert.equal(await reserveTelegramAttempt(env, searchKey, "search", NOW), "reserved");
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), reservationsBefore + 1);
+
+    const latePreview = await prepareManagement(env, { operation: "add", argument: "652" }, NOW);
+    const lateToken = await tokenOf(latePreview);
+    const lateDigest = await sha256(lateToken);
+    let armedLate = true;
+    const lateDb = controlDb(local.db, {
+      afterRun: async (sql) => {
+        if (!armedLate || !sql.includes("INSERT INTO telegram_query_reservations")) {
+          return;
+        }
+        armedLate = false;
+        await local.db.prepare(
+          `UPDATE telegram_management_intents
+           SET status = 'unknown', outcome = 'abandoned', finished_at = ?
+           WHERE token_digest = ? AND status = 'claimed'`,
+        ).bind(executed, lateDigest).run();
+      },
+    });
+    const late = await confirmManagement(envOf(lateDb), { token: lateToken }, NOW);
+    assert.equal(late.status, "unknown", late.text);
+    assert.doesNotMatch(late.text, /已加入/);
+    assert.equal(fetched.calls(), beforeAdmission);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), reservationsBefore + 2);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '652'"), 0);
+    const lateAgain = await confirmManagement(env, { token: lateToken }, NOW);
+    assert.notEqual(lateAgain.status, "ok");
+    assert.equal(fetched.calls(), beforeAdmission);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations"), reservationsBefore + 2);
+    const afterLate = await effects();
+    assert.equal(afterLate.products, before.products);
+    assert.equal(afterLate.observations, before.observations);
+    assert.equal(afterLate.events, before.events);
+    assert.equal(afterLate.outbox, before.outbox);
+    assert.equal(afterLate.queued, before.queued);
+    assert.equal(afterLate.tokens, before.tokens);
+    assert.equal(afterLate.revision, before.revision);
+    assert.equal(afterLate.status, before.status);
+    assert.equal(afterLate.target, before.target);
+
+    const day = sydneyDay(NOW);
+    for (let index = 0; index < 3; index += 1) {
+      await local.db.prepare(
+        `INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at)
+         VALUES (?, ?, 'search', ?)`,
+      ).bind(`quota-r3-${index}`, day, NOW.toISOString()).run();
+    }
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = ?", day), 5);
+    const quotaPreview = await prepareManagement(env, { operation: "add", argument: "653" }, NOW);
+    const quota = await confirmManagement(env, { token: await tokenOf(quotaPreview) }, NOW);
+    assert.equal(quota.status, "quota", quota.text);
+    assert.match(quota.text, /额度/);
+    assert.doesNotMatch(quota.text, /请先查看/);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = ?", day), 5);
+    assert.equal(fetched.calls(), beforeAdmission);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products WHERE retailer_product_id = '653'"), 0);
   } finally {
     fetched.restore();
     await local.dispose();

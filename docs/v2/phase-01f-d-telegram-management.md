@@ -29,6 +29,12 @@ Claim stores `execution_deadline` as `claimed_at` plus 15 minutes. Sweep still t
 
 For add and refresh, the observation keeps the provider response time. Source age is assessed again at the write. A source already older than 24 hours is rejected, and a source that crosses 24 hours before the write is rejected as well. The reply says when the source time is within 24 hours, already past 24 hours, or unknown. Freshness stays unknown unless a later phase confirms it. The five-minute future skew remains unknown rather than stale.
 
+## R3 admission clock
+
+The execution deadline is compared with the database clock at statement execution, in UTC with fractional seconds. The comparison is strict: the exact deadline rejects the operation. A Worker timestamp captured before the statement cannot extend it. Claim, cancel, sweep, the business fence, and management admission all use that same clock. Production leaves `management_clock` empty, so SQLite's own UTC now is the authority. Tests may store one internal row. RPC input cannot set it.
+
+A confirmed add or refresh admits its provider attempt in the reservation insert. That insert requires the exact intent digest, the expected operation, claimed status, a still-open database deadline, the existing request identity, and the shared five-attempt Sydney-day allowance. A closed intent is not reported as quota exhaustion. A `changes` value other than 0 or 1 stays ambiguous. The inserted reservation is the admission point and stays charged. A later read can still refuse the provider call; that read and the external HTTP request are not one transaction. An admitted attempt is not retried or refunded. Search and price keep the previous reservation statement when no management intent is involved.
+
 `/add` accepts a numeric SKU or one Coles URL. The URL must be HTTPS, the host must be exactly `www.coles.com.au` or `coles.com.au`, and it cannot carry credentials, a non-default port, a query string or a fragment. The path yields only the numeric SKU. The URL is not fetched. Telegram and the price Worker use this same grammar. The wider product-id reader used for provider payloads is unchanged. The stored intent operation must match the payload operation.
 
 ## Callbacks
