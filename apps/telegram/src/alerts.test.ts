@@ -33,20 +33,23 @@ function alert(overrides: Partial<OwnerAlert> = {}): OwnerAlert {
   };
 }
 
-test("merged alert text is plain Chinese and does not invent a promotion", () => {
+test("merged alert text is concise and does not invent a promotion", () => {
   const text = formatOwnerAlert(alert());
-  assert.match(text, /Coles Full Cream Milk/);
-  assert.match(text, /Coles Marrickville（4166）/);
-  assert.match(text, /A\$5\.00 → A\$3\.00（下降 40\.0%）/);
-  assert.match(text, /已达到目标价 A\$4\.00/);
-  assert.match(text, /悉尼/);
+  assert.match(text, /<b>Coles Full Cream Milk<\/b>/);
+  assert.match(text, /\$3\.00（之前 \$5\.00）/);
+  assert.match(text, /-40%/);
+  assert.match(text, /已达到目标价 \$4\.00/);
+  assert.match(text, /11月28日 12:00/);
   assert.match(text, /不是 Coles 官方核验价/);
-  assert.match(text, /https:\/\/www\.coles\.com\.au\/product\/coles-full-cream-milk-8150288/);
+  assert.match(text, /<a href="https:\/\/www\.coles\.com\.au\/product\/coles-full-cream-milk-8150288">查看商品<\/a>/);
+  assert.equal(text.includes("4166"), false);
   assert.equal(text.includes("半价"), false);
   assert.equal(text.includes("库存"), false);
   assert.equal(text.includes("促销"), false);
-  assert.equal(text.includes("<"), false);
   assert.equal(formatOwnerAlert(alert({ targetCrossed: false, targetPrice: null })).includes("目标价"), false);
+  const marked = formatOwnerAlert(alert({ productName: "Milk & Oat" }));
+  assert.match(marked, /Milk &amp; Oat/);
+  assert.equal(marked.includes("Milk & Oat"), false);
 });
 
 test("alert DTO rejects another recipient, store, method, or non-drop", () => {
@@ -73,7 +76,9 @@ test("plain send uses only the configured owner chat and sendMessage", async () 
   assert.equal(captured.url.endsWith("/sendMessage"), true);
   assert.equal(captured.url.includes("/sendPhoto"), false);
   assert.equal(captured.body["chat_id"], OWNER);
-  assert.equal(Object.hasOwn(captured.body, "parse_mode"), false);
+  assert.equal(captured.body["parse_mode"], "HTML");
+  assert.equal(captured.body["disable_web_page_preview"], true);
+  assert.deepEqual(captured.body["link_preview_options"], { is_disabled: true });
   assert.match(String(captured.body["text"]), /不是 Coles 官方核验价/);
 });
 

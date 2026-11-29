@@ -37,13 +37,16 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     if (response.status === 401) {
-      throw new Error("未授权：请粘贴 API 日志中的 BOOTSTRAP_TOKEN 并保存");
+      throw new Error("未授权。请保存访问令牌后再试。");
     }
     const text = await response.text();
     try {
       const json = JSON.parse(text) as { message?: string };
-      throw new Error(json.message || text || `HTTP ${response.status}`);
+      throw new Error(json.message || "服务没有返回结果。");
     } catch (err) {
+      if (err instanceof SyntaxError) {
+        throw new Error("服务没有返回结果。");
+      }
       if (err instanceof Error && err.message !== text) {
         throw err;
       }

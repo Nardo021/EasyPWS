@@ -13,6 +13,23 @@ import {
 } from "../lib/api";
 import { PriceChart } from "../components/PriceChart";
 
+function recordedAt(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "时间未知";
+  }
+  const parts = new Intl.DateTimeFormat("en-AU", {
+    timeZone: "Australia/Sydney",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${pick("month")}月${pick("day")}日 ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
+}
+
 export default function HomePage() {
   const [tokenInput, setTokenInput] = useState("");
   const [savedToken, setSavedToken] = useState("");
@@ -34,6 +51,7 @@ export default function HomePage() {
   const [alertsEnabled, setAlertsEnabled] = useState(false);
   const [alertsReady, setAlertsReady] = useState(false);
   const [alertAck, setAlertAck] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<WatchlistItem | null>(null);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.listingId === selected) ?? null,
@@ -86,11 +104,7 @@ export default function HomePage() {
         }
         if (me.mode === "local" || me.mode === "private") {
           setLocalMode(true);
-          setBanner(
-            [me.storeName, me.storeId ? `门店 ${me.storeId}` : "", me.sourceLabel, me.priceNote]
-              .filter(Boolean)
-              .join(" · "),
-          );
+          setBanner(me.storeName ?? null);
           if (me.mode === "private") {
             setInfo(`已通过 Cloudflare Access 登录 ${me.email}`);
           }
@@ -147,10 +161,10 @@ export default function HomePage() {
 
   return (
     <main>
-      <h1 className="brand">EasyPWS</h1>
-      <p className="tagline">
-        监控 Coles 价格、半价与历史最低 —— 独立于 Home Assistant。
-      </p>
+      <header className="top">
+        <h1 className="brand">EasyPWS</h1>
+        <p className="tagline">看价格、优惠和历史。</p>
+      </header>
 
       {banner ? <p className="meta">{banner}</p> : null}
       {pending ? <p className="meta">正在处理…</p> : null}
@@ -159,7 +173,7 @@ export default function HomePage() {
       <section className="row">
         <input
           type={showToken ? "text" : "password"}
-          placeholder="API Bearer Token（BOOTSTRAP_TOKEN）"
+          placeholder="访问令牌"
           value={tokenInput}
           onChange={(e) => setTokenInput(e.target.value)}
           autoComplete="off"
@@ -205,9 +219,7 @@ export default function HomePage() {
       {savedToken ? (
         <p className="meta">当前 Token：{maskToken(savedToken)}</p>
       ) : (
-        <p className="meta">
-          首次部署：`journalctl -u easypws -n 100 | grep BOOTSTRAP_TOKEN`
-        </p>
+        <p className="meta">还没有访问令牌。</p>
       )}
       </>
       )}
@@ -215,10 +227,8 @@ export default function HomePage() {
 
       {localMode && alertsReady ? (
         <section className="panel">
-          <h2 className="section-title">Telegram 价格提醒</h2>
-          <p className="meta">
-            默认关闭。开启后，只把之后的降价发到已绑定的所有者私聊。价格是第三方 API 报告价，不是 Coles 官方核验价。关闭、暂停或删除只会停掉尚未认领的提醒，已有记录会保留。一旦认领成功，这条提醒可能仍会发出，而且无法撤回。关闭期间的降价在再次开启后不会补发。
-          </p>
+          <h2 className="section-title">提醒</h2>
+          <p className="meta">关闭时不发送。开启后，只把之后的降价发到 Telegram。已发出的不能撤回，关闭期间的降价也不会补发。</p>
           <p className="meta">当前：{alertsEnabled ? "已开启" : "已关闭"}</p>
           {alertsEnabled ? null : (
             <label className="meta" style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start" }}>
@@ -228,7 +238,7 @@ export default function HomePage() {
                 checked={alertAck}
                 onChange={(event) => setAlertAck(event.target.checked)}
               />
-              <span>我了解这些价格不是 Coles 官方核验价，并只想接收之后的提醒。</span>
+              <span>我知道这不是官方核验价，只接收之后的提醒。</span>
             </label>
           )}
           <div className="row" style={{ marginTop: "0.75rem" }}>
@@ -268,7 +278,7 @@ export default function HomePage() {
                   });
                 }}
               >
-                开启后续提醒
+                开启提醒
               </button>
             )}
           </div>
@@ -276,10 +286,10 @@ export default function HomePage() {
       ) : null}
 
       <section className="panel">
-        <h2 className="section-title">搜索 Coles</h2>
+        <h2 className="section-title">搜索</h2>
         <div className="row">
           <input
-            placeholder="关键词（若被风控拦截请改用 URL 导入）"
+            placeholder="商品、品牌"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -311,12 +321,14 @@ export default function HomePage() {
                   <strong>
                     {[r.brand, r.name, r.size].filter(Boolean).join(" ")}
                   </strong>
-                  <div className="meta">
-                    {r.currentPrice !== undefined ? `$${r.currentPrice}` : "—"}{" "}
-                    ·{" "}
-                    <a href={r.productUrl} target="_blank" rel="noreferrer">
-                      商品页
-                    </a>
+                  <div className="price-line">
+                    <span className="price">
+                      {r.currentPrice !== undefined ? `$${r.currentPrice.toFixed(2)}` : "—"}
+                    </span>
+                    {r.regularPrice !== undefined && r.currentPrice !== undefined && r.regularPrice > r.currentPrice ? (
+                      <span className="was">原价 ${r.regularPrice.toFixed(2)}</span>
+                    ) : null}
+                    <a href={r.productUrl} target="_blank" rel="noreferrer">查看商品</a>
                   </div>
                 </div>
                 <button
@@ -338,7 +350,7 @@ export default function HomePage() {
                     });
                   }}
                 >
-                  监控
+                  加入
                 </button>
               </div>
             ))}
@@ -349,10 +361,10 @@ export default function HomePage() {
       </section>
 
       <section className="panel">
-        <h2 className="section-title">URL 导入</h2>
+        <h2 className="section-title">用链接添加</h2>
         <div className="row">
           <input
-            placeholder="粘贴 Coles 商品 URL"
+            placeholder="Coles 商品链接"
             value={url}
             onChange={(e) => setUrl(e.target.value)}
           />
@@ -382,19 +394,19 @@ export default function HomePage() {
               });
             }}
           >
-            加入监控
+            加入收藏
           </button>
         </div>
         {error ? <p className="error">{error}</p> : null}
       </section>
 
       <section className="panel">
-        <h2 className="section-title">Watchlist</h2>
+        <h2 className="section-title">收藏</h2>
         {items.length === 0 ? (
           <p className="meta">
             {localMode
-              ? "还没有监控商品。搜索，或粘贴 Coles 商品链接。"
-              : "还没有监控商品。先保存 Token，再粘贴 Coles URL。"}
+              ? "还没有收藏。可以搜索，或粘贴商品链接。"
+              : "还没有收藏。先保存访问令牌。"}
           </p>
         ) : (
           items.map((item) => (
@@ -403,46 +415,34 @@ export default function HomePage() {
                 <h3>
                   <button
                     type="button"
-                    className="secondary"
-                    style={{ padding: 0, border: 0 }}
+                    className="text"
                     onClick={() => setSelected(item.listingId)}
                   >
                     {item.productName}
                   </button>
                 </h3>
-                <div className="meta">
-                  {item.storeName ? `${item.storeName} · ` : ""}
-                  {item.retailer} · {item.promotionType}
-                  {item.availabilityLabel ? ` · ${item.availabilityLabel}` : ""}
-                  {item.discountPercentage !== undefined
-                    ? ` · -${item.discountPercentage}%`
-                    : ""}
-                  <br />
-                  历史最低 {item.historicalLow ?? "—"} ·{" "}
+                <p className="price-line">
+                  <span className="price">
+                    {item.currentPrice !== undefined ? `$${item.currentPrice.toFixed(2)}` : "—"}
+                  </span>
+                  {item.regularPrice !== undefined && item.currentPrice !== undefined && item.regularPrice > item.currentPrice ? (
+                    <span className="was">原价 ${item.regularPrice.toFixed(2)}</span>
+                  ) : null}
+                  {item.discountPercentage !== undefined ? (
+                    <span className="save">-{item.discountPercentage}%</span>
+                  ) : null}
+                </p>
+                <p className="meta">
                   {item.monitoringStatus === "active" ? "监控中" : "已暂停"}
+                  {item.availabilityLabel ? ` · ${item.availabilityLabel}` : ""}
+                  {item.historicalLow !== undefined ? ` · 最低 $${item.historicalLow.toFixed(2)}` : ""}
+                  {item.targetPrice !== undefined ? ` · 目标 $${item.targetPrice.toFixed(2)}` : ""}
                   <br />
-                  {item.sourceLabel ? `${item.sourceLabel} · ` : ""}
-                  {item.lastCheckedAt
-                    ? `上次获取 ${new Date(item.lastCheckedAt).toLocaleString("zh-CN")}`
-                    : "尚未获取"}
-                  <br />
-                  {item.alerts?.[0] ? (
-                    <>
-                      {item.alerts[0]}
-                      <br />
-                    </>
-                  ) : null}
-                  {item.priceNote ? (
-                    <>
-                      {item.priceNote}
-                      <br />
-                    </>
-                  ) : null}
-                  <a href={item.productUrl} target="_blank" rel="noreferrer">
-                    打开商品页
-                  </a>
-                </div>
-                <div className="row" style={{ marginTop: "0.6rem" }}>
+                  {item.lastCheckedAt ? `记录于 ${recordedAt(item.lastCheckedAt)}` : "尚未记录"}
+                  {item.alerts?.[0] ? ` · ${item.alerts[0]}` : ""}
+                </p>
+                <a href={item.productUrl} target="_blank" rel="noreferrer">查看商品</a>
+                <div className="row target-row">
                   <input
                     placeholder="目标价"
                     value={targetDrafts[item.watchlistItemId] ?? ""}
@@ -452,7 +452,6 @@ export default function HomePage() {
                         [item.watchlistItemId]: e.target.value,
                       }))
                     }
-                    style={{ maxWidth: 120 }}
                   />
                   <button
                     type="button"
@@ -470,17 +469,11 @@ export default function HomePage() {
                       });
                     }}
                   >
-                    设目标价
+                    设置目标价
                   </button>
                 </div>
               </div>
-              <div>
-                <div className="price">
-                  {item.currentPrice !== undefined
-                    ? `$${item.currentPrice.toFixed(2)}`
-                    : "—"}
-                </div>
-                <div className="actions">
+              <div className="actions">
                   <button
                     type="button"
                     className="secondary"
@@ -522,17 +515,11 @@ export default function HomePage() {
                   <button
                     type="button"
                     className="danger"
-                    onClick={() =>
-                      startTransition(async () => {
-                        await easypwsApi.remove(item.watchlistItemId);
-                        refreshList();
-                      })
-                    }
+                    onClick={() => setPendingDelete(item)}
                   >
                     删除
                   </button>
                 </div>
-              </div>
             </article>
           ))
         )}
@@ -541,10 +528,40 @@ export default function HomePage() {
       {selectedItem ? (
         <section className="panel">
           <h2 className="section-title">{selectedItem.productName}</h2>
-          <p className="meta">价格走势（append-only observations）</p>
+          <p className="meta">价格记录。横轴是记录时间，不是价格源的新鲜度。</p>
           <PriceChart points={points} />
         </section>
       ) : null}
+
+      {pendingDelete ? (
+        <section className="dialog" role="dialog" aria-labelledby="delete-title">
+          <h2 id="delete-title">删除 {pendingDelete.productName}</h2>
+          <p>会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。已发出的提醒不能撤回。</p>
+          <div className="dialog-actions">
+            <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>取消</button>
+            <button
+              type="button"
+              className="danger"
+              onClick={() => {
+                const target = pendingDelete;
+                setPendingDelete(null);
+                startTransition(async () => {
+                  await easypwsApi.remove(target.watchlistItemId);
+                  if (selected === target.listingId) {
+                    setSelected(null);
+                    setPoints([]);
+                  }
+                  refreshList();
+                });
+              }}
+            >
+              确认删除
+            </button>
+          </div>
+        </section>
+      ) : null}
+
+      <p className="note">金额为澳元。价格是第三方报告价，不是 Coles 官方核验价。</p>
     </main>
   );
 }

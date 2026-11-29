@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { handleTelegramWebhook, type MessageSender, type TelegramEnv } from "./index.js";
+import { handleTelegramWebhook, sendTelegramMessage, type MessageSender, type TelegramEnv } from "./index.js";
 
 const OWNER_ID = "123456789";
 const SECRET = "this_is_a_local_test_secret_1234567890";
@@ -97,10 +97,10 @@ test("owner /help lists read-only queries and the price caveat", async () => {
   assert.equal(response.status, 200);
   assert.match(messages[0] ?? "", /\/search/);
   assert.match(messages[0] ?? "", /\/deals/);
+  assert.match(messages[0] ?? "", /\/remove/);
+  assert.match(messages[0] ?? "", /\/confirm/);
   assert.match(messages[0] ?? "", /不是 Coles 官方核验价/);
-  assert.match(messages[0] ?? "", /不会刷新价格/);
-  assert.match(messages[0] ?? "", /可能向价格源查询一次/);
-  assert.match(messages[0] ?? "", /不会刷新或修改已保存的收藏/);
+  assert.equal((messages[0] ?? "").includes("不会刷新价格"), false);
 });
 
 test("missing webhook header is denied before any database access or message", async () => {
@@ -389,7 +389,7 @@ test("management previews and malformed callbacks do not commit", async () => {
   }), bound, async ({ text }) => { messages.push(text); }, async () => { throw new Error("ack failed"); });
   assert.deepEqual(calls.map((call) => call.method), ["status"]);
   assert.equal(calls.some((call) => call.method === "query" || call.method === "confirm" || call.method === "prepare"), false);
-  assert.match(messages[0] ?? "", /没有请求价格源/);
+  assert.match(messages[0] ?? "", /数字 SKU/);
   assert.match(messages[4] ?? "", /按钮无法使用/);
   assert.match(messages[5] ?? "", /加入按钮已停用/);
   assert.deepEqual(acks, ["cb-bad"]);
@@ -515,6 +515,52 @@ test("a stranger callback is ignored before any management call", async () => {
   assert.equal(sent, false);
   assert.equal(called, false);
   assert.equal((bound.DB as unknown as FakeDb).receipts.size, 0);
+});
+
+test("provider markup in a query result is not forwarded", async () => {
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => ({ status: "ok", text: "<b>ok</b>\n<script>alert(1)</script>" }),
+  };
+  const rejected: string[] = [];
+  const response = await handleTelegramWebhook(request(update("/price 1251527", { id: 77 })), bound,
+    async ({ text }) => { rejected.push(text); });
+  assert.equal(response.status, 200);
+  assert.match(rejected[0] ?? "", /无法使用/);
+  assert.equal((rejected[0] ?? "").includes("<script>"), false);
+});
+
+test("send uses HTML, disables previews, and puts cancel before confirm", async () => {
+  const original = globalThis.fetch;
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+  try {
+    await sendTelegramMessage({
+      chatId: OWNER_ID,
+      botToken: TOKEN,
+      text: "<b>删除收藏</b>\n会删除价格历史。",
+      buttons: [
+        { text: "取消", data: "x:abcdefghijklmnopqrstuv" },
+        { text: "确认删除", data: "c:abcdefghijklmnopqrstuv" },
+      ],
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+  const body = bodies[0];
+  assert.ok(body);
+  assert.equal(body["parse_mode"], "HTML");
+  assert.equal(body["disable_web_page_preview"], true);
+  const keyboard = body["reply_markup"] as { inline_keyboard: Array<Array<{ text: string }>> };
+  assert.deepEqual(keyboard.inline_keyboard[0]?.map((button) => button.text), ["取消", "确认删除"]);
+  await assert.rejects(() => sendTelegramMessage({
+    chatId: OWNER_ID,
+    botToken: TOKEN,
+    text: "<script>alert(1)</script>",
+  }));
 });
 
 test("only POST /webhook is supported, unknown paths expose no owner details", async () => {

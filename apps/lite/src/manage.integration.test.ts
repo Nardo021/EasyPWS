@@ -181,13 +181,15 @@ test("previews, cancellation and guarded mutations do not call the provider", { 
     ).bind(NOW.toISOString()).run();
     const status = await readManagementStatus(env, {}, NOW);
     assert.equal(status.status, "ok");
-    assert.match(status.text, /没有请求价格源/);
+    assert.match(status.text, /今日查询/);
     assert.equal(fetched.calls(), 0);
     const existing = await prepareManagement(env, { operation: "add", argument: "1251527" }, NOW);
     assert.equal(existing.status, "conflict");
     assert.equal(existing.token, undefined);
     const removal = await prepareManagement(env, { operation: "remove", argument: "1251527" }, NOW);
     assert.match(removal.text, /价格历史/);
+    assert.equal(removal.buttons?.[0]?.text, "取消");
+    assert.equal(removal.buttons?.[1]?.text, "确认删除");
     assert.equal(fetched.calls(), 0);
     const removed = await confirmManagement(env, { token: await tokenOf(removal) }, NOW);
     assert.equal(removed.status, "ok");

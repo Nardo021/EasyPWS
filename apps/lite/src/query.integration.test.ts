@@ -177,7 +177,7 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     const firstKey = await key("milk-1");
     const first = await runPriceQuery(env, { operation: "search", argument: "Milk", requestKey: firstKey }, now);
     assert.equal(first.status, "ok");
-    assert.match(first.text, /AUD 3\.30/);
+    assert.match(first.text, /\$3\.30/);
     assert.match(first.text, /不是 Coles 官方核验价/);
     assert.match(first.text, /1251527/);
     assert.match(first.text, /https:\/\/www\.coles\.com\.au\/product\/1251527/);
@@ -190,7 +190,7 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
       requestKey: cacheHitKey,
     }, new Date(now.getTime() + 60_000));
     assert.match(cached.text, /缓存/);
-    assert.match(cached.text, /AUD 3\.30/);
+    assert.match(cached.text, /\$3\.30/);
     assert.equal(fetchMock.calls(), 1);
     assert.equal(await count(local.db, `SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE request_key = '${cacheHitKey}'`), 0);
 
@@ -281,16 +281,16 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     const past = await runPriceQuery(env, { operation: "history", argument: "1251527" }, now);
     const deal = await runPriceQuery(env, { operation: "deals" }, now);
     const absent = await runPriceQuery(env, { operation: "history", argument: "42" }, now);
-    assert.match(listed.text, /没有请求价格源/);
-    assert.match(listed.text, /AUD 3\.30/);
-    assert.match(past.text, /AUD 3\.30/);
+    assert.match(listed.text, /收藏/);
+    assert.match(listed.text, /\$3\.30/);
+    assert.match(past.text, /\$3\.30/);
     assert.match(past.text, /已保存的历史记录/);
-    assert.match(past.text, /4166/);
+    assert.match(past.text, /不是当前价格/);
     assert.match(past.text, /不是 Coles 官方核验价/);
     assert.match(past.text, /记录时间/);
     assert.equal(past.text.includes("来源时间"), false);
-    assert.match(deal.text, /记录折扣/);
-    assert.match(deal.text, /不是 Coles 官方核验特价/);
+    assert.match(deal.text, /节省 \$2\.20/);
+    assert.match(deal.text, /不是 Coles 官方核验价/);
     assert.equal(absent.status, "not_found");
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM provider_calls"), before);
     assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM watched_products"), productsBefore);
@@ -821,7 +821,7 @@ test("both private RPC directions work across two local workers", { timeout: 180
     const detail = `hosts=${hosts.join(",")} db=${recorded?.n ?? "none"} sent=${JSON.stringify(sent).slice(0, 400)}`;
     assert.equal(providerCalls, 1, detail);
     assert.equal(sent.length, 1, detail);
-    assert.match(sent[0] ?? "", /AUD 3\.30/, detail);
+    assert.match(sent[0] ?? "", /\$3\.30/, detail);
     assert.match(sent[0] ?? "", /不是 Coles 官方核验价/);
     const priceEnv = await price.getEnv();
     assert.ok(priceEnv["TELEGRAM_ALERTS"], "reciprocal AlertDelivery binding is missing");
@@ -903,7 +903,7 @@ test("both private RPC directions work across two local workers", { timeout: 180
     assert.equal(providerCalls, 1);
     assert.equal(sent.length, 3);
     assert.match(sent[2] ?? "", /提醒/);
-    assert.match(sent[2] ?? "", /没有请求价格源/);
+    assert.match(sent[2] ?? "", /今日查询/);
 
     const secret = "this_is_a_local_test_secret_1234567890";
     const productId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
