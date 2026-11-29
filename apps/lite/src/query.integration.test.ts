@@ -907,8 +907,31 @@ test("both private RPC directions work across two local workers", { timeout: 180
     assert.equal(statusResponse.status, 200);
     assert.equal(providerCalls, 1);
     assert.equal(sent.length, 3);
-    assert.match(sent[2] ?? "", /提醒/);
+    assert.match(sent[2] ?? "", /<b>状态<\/b>/);
+    assert.match(sent[2] ?? "", /"parse_mode":"HTML"/);
     assert.match(sent[2] ?? "", /今日查询/);
+    const alertsResponse = await telegram.fetch("https://easypws-telegram.yanze.me/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "this_is_a_local_test_secret_1234567890",
+      },
+      body: JSON.stringify({
+        update_id: 778,
+        message: {
+          message_id: 4,
+          date: 1,
+          from: { id: 123456789, is_bot: false, first_name: "Owner" },
+          chat: { id: 123456789, type: "private" },
+          text: "/alerts",
+        },
+      }),
+    });
+    assert.equal(alertsResponse.status, 200);
+    assert.equal(providerCalls, 1);
+    assert.equal(sent.length, 4);
+    assert.match(sent[3] ?? "", /<b>状态<\/b>/);
+    assert.match(sent[3] ?? "", /"parse_mode":"HTML"/);
 
     const secret = "this_is_a_local_test_secret_1234567890";
     const productId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

@@ -614,6 +614,56 @@ test("new HTML is used only with the format discriminator, and rolled back text 
   assert.equal(fallback[0]?.text, "Milk & Oat");
 });
 
+test("status and alerts use HTML only with the format discriminator", async () => {
+  const calls: string[] = [];
+  const bound = env(new FakeDb());
+  const plain = "状态\n提醒 已关闭\n今日查询 0/5，剩余 5";
+  const html = "<b>状态</b>\n提醒 已关闭\n今日查询 0/5，剩余 5";
+  const legacy = "<b>状态</b>\n提醒 A & B";
+  const replies = [
+    { status: "ok", text: plain, format: "telegram-html-v1", html },
+    { status: "ok", text: legacy },
+    { status: "ok", text: plain, format: "telegram-html-v1", html },
+    { status: "ok", text: legacy },
+  ];
+  bound.PRICE_QUERY = {
+    query: async () => {
+      calls.push("query");
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async () => {
+      calls.push("prepare");
+      return { status: "preview", text: "不应出现" };
+    },
+    status: async () => {
+      calls.push("status");
+      const next = replies.shift();
+      if (!next) {
+        throw new Error("unexpected status");
+      }
+      return next;
+    },
+  };
+  const sent: Array<{ text: string; markup: boolean }> = [];
+  const send = async ({ text, markup }: { text: string; markup: boolean }) => {
+    sent.push({ text, markup });
+  };
+  await handleTelegramWebhook(request(update("/status", { id: 1201 })), bound, send);
+  await handleTelegramWebhook(request(update("/status", { id: 1202 })), bound, send);
+  await handleTelegramWebhook(request(update("/alerts", { id: 1203 })), bound, send);
+  await handleTelegramWebhook(request(update("/alerts", { id: 1204 })), bound, send);
+  assert.deepEqual(calls, ["status", "status", "status", "status"]);
+  assert.equal(sent[0]?.markup, true);
+  assert.equal(sent[0]?.text, html);
+  assert.equal(sent[0]?.text.includes("<b>状态</b>"), true);
+  assert.equal(sent[1]?.markup, false);
+  assert.equal(sent[1]?.text, legacy);
+  assert.equal(sent[2]?.markup, true);
+  assert.equal(sent[2]?.text, html);
+  assert.equal(sent[3]?.markup, false);
+  assert.equal(sent[3]?.text, legacy);
+});
+
 test("only POST /webhook is supported, unknown paths expose no owner details", async () => {
   const get = new Request("https://bot.example.test/health");
   const response = await handleTelegramWebhook(get, env(), async () => {

@@ -1169,13 +1169,13 @@ export async function readManagementStatus(env: Env, input: unknown, now = new D
     const telegramUsed = used?.n ?? 0;
     const remaining = Math.max(0, TELEGRAM_QUERY_BUDGET - telegramUsed);
     const alerts = consent?.enabled === 1 ? "已开启" : "已关闭";
-    return reply("ok", [
-      "<b>状态</b>",
+    const view = headed("状态", [
       `提醒 ${alerts}`,
       `今日查询 ${telegramUsed}/${TELEGRAM_QUERY_BUDGET}，剩余 ${remaining}`,
       `自动检查 ${monitor.usedToday}/${monitor.budget}`,
       `收藏 监控 ${active} · 暂停 ${paused}`,
-    ].join("\n"));
+    ]);
+    return reply("ok", view.plain, { html: view.html });
   } catch {
     return reply("unknown", "状态无法读取。");
   }

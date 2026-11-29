@@ -181,7 +181,12 @@ test("previews, cancellation and guarded mutations do not call the provider", { 
     ).bind(NOW.toISOString()).run();
     const status = await readManagementStatus(env, {}, NOW);
     assert.equal(status.status, "ok");
+    assert.match(status.text, /^状态\n提醒 /);
     assert.match(status.text, /今日查询/);
+    assert.equal(status.text.includes("<"), false);
+    assert.equal(status.format, "telegram-html-v1");
+    assert.match(status.html ?? "", /<b>状态<\/b>/);
+    assert.match(status.html ?? "", /今日查询/);
     assert.equal(fetched.calls(), 0);
     const existing = await prepareManagement(env, { operation: "add", argument: "1251527" }, NOW);
     assert.equal(existing.status, "conflict");

@@ -1,3 +1,5 @@
+import { parseRemovalResponse, type RemovalVerdict } from "./deletion";
+
 const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
 
 export function getStoredToken(): string {
@@ -136,7 +138,21 @@ export const easypwsApi = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
-  remove: (id: string) => api(`/watchlists/items/${id}`, { method: "DELETE" }),
+  remove: async (id: string): Promise<RemovalVerdict> => {
+    try {
+      const token = getStoredToken();
+      const response = await fetch(`${API_BASE}/api/v1/watchlists/items/${id}`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      return parseRemovalResponse(response.status, await response.text());
+    } catch {
+      return { kind: "ambiguous", status: null };
+    }
+  },
   refresh: (id: string) =>
     api(`/watchlists/items/${id}/refresh`, { method: "POST" }),
   setTarget: (id: string, targetPrice: number) =>

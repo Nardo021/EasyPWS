@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import {
   clearStoredToken,
   easypwsApi,
@@ -11,6 +11,7 @@ import {
   type SearchResult,
   type WatchlistItem,
 } from "../lib/api";
+import { createDeletionBook, inspectDelete, startDelete, type DeletePhase } from "../lib/deletion";
 import { PriceChart } from "../components/PriceChart";
 
 function titled(name: string, brand?: string, size?: string): string {
@@ -79,6 +80,11 @@ export default function HomePage() {
   const [alertAck, setAlertAck] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<WatchlistItem | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deletePhase, setDeletePhase] = useState<DeletePhase>("idle");
+  const deletionRef = useRef(createDeletionBook());
+  const pendingDeleteId = useRef<string | null>(null);
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
 
   const selectedItem = useMemo(
     () => items.find((i) => i.listingId === selected) ?? null,
@@ -556,8 +562,11 @@ export default function HomePage() {
                     type="button"
                     className="danger"
                     onClick={() => {
-                      setDeleteError(null);
+                      const view = inspectDelete(deletionRef.current, item.watchlistItemId);
+                      pendingDeleteId.current = item.watchlistItemId;
                       setPendingDelete(item);
+                      setDeletePhase(view.phase);
+                      setDeleteError(view.phase === "idle" || view.phase === "inflight" ? null : view.message);
                     }}
                   >
                     删除
@@ -581,37 +590,107 @@ export default function HomePage() {
           <h2 id="delete-title">删除 {titled(pendingDelete.productName, pendingDelete.brand, pendingDelete.size)}</h2>
           {pendingDelete.sku ? <p className="meta">SKU {pendingDelete.sku}</p> : null}
           <p>会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。尚未领取的排队提醒会停掉。已经领取的仍可能发出，已发出的不能撤回。</p>
+          {deletePhase === "inflight" ? <p className="meta">正在删除…</p> : null}
           {deleteError ? <p className="error">{deleteError}</p> : null}
           <div className="dialog-actions">
-            <button type="button" className="secondary" onClick={() => { setPendingDelete(null); setDeleteError(null); }}>取消</button>
+            <button type="button" className="secondary" onClick={() => {
+              pendingDeleteId.current = null;
+              setPendingDelete(null);
+              setDeleteError(null);
+            }}>取消</button>
             <button
               type="button"
               className="danger"
-              disabled={pending}
+              disabled={deletePhase === "inflight" || deletePhase === "locked" || deletePhase === "absent"}
               onClick={() => {
                 const target = pendingDelete;
-                startTransition(async () => {
-                  setDeleteError(null);
-                  setInfo(null);
-                  try {
-                    await easypwsApi.remove(target.watchlistItemId);
-                    setPendingDelete(null);
-                    setInfo("已删除。");
-                    if (selected === target.listingId) {
-                      setSelected(null);
-                      setPoints([]);
-                    }
-                    refreshList();
-                  } catch (err) {
-                    setInfo(null);
-                    setDeleteError(uncertainResult(err)
-                      ? "删除结果不确定。请先查看收藏，不要重复删除。"
-                      : err instanceof Error ? err.message : "删除没有完成。");
-                    try {
-                      const data = await easypwsApi.listWatchlist();
-                      applyItems(data.items);
-                    } catch {
-                      // A failed read leaves the current list in place. The delete is not retried.
+                if (!target) {
+                  return;
+                }
+                const itemId = target.watchlistItemId;
+                const listingId = target.listingId;
+                const started = startDelete(deletionRef.current, {
+                  remove: (id) => easypwsApi.remove(id),
+                  list: async () => (await easypwsApi.listWatchlist()).items,
+                }, itemId);
+                if (!started.started) {
+                  const view = inspectDelete(deletionRef.current, itemId);
+                  setDeletePhase(view.phase);
+                  setDeleteError(view.message);
+                  return;
+                }
+                setDeletePhase("inflight");
+                setDeleteError(null);
+                setInfo(null);
+                void started.result.then((result) => {
+                  const open = pendingDeleteId.current === itemId;
+                  switch (result.outcome) {
+                    case "ignored":
+                      return;
+                    case "deleted":
+                      if (selectedRef.current === listingId) {
+                        setSelected(null);
+                        setPoints([]);
+                      }
+                      if (open) {
+                        pendingDeleteId.current = null;
+                        setPendingDelete(null);
+                        setDeleteError(null);
+                      }
+                      setDeletePhase("idle");
+                      setInfo(result.message);
+                      void easypwsApi.listWatchlist()
+                        .then((data) => applyItems(data.items))
+                        .catch(() => undefined);
+                      return;
+                    case "absent":
+                      applyItems(result.items);
+                      if (selectedRef.current === listingId) {
+                        setSelected(null);
+                        setPoints([]);
+                      }
+                      if (open) {
+                        setDeletePhase("absent");
+                        setDeleteError(result.message);
+                        setInfo(null);
+                      } else {
+                        setError(result.message);
+                      }
+                      return;
+                    case "present":
+                      applyItems(result.items);
+                      if (open) {
+                        setDeletePhase("present");
+                        setDeleteError(result.message);
+                        setInfo(null);
+                      } else {
+                        setError(result.message);
+                      }
+                      return;
+                    case "locked":
+                      if (open) {
+                        setDeletePhase("locked");
+                        setDeleteError(result.message);
+                        setInfo(null);
+                      } else {
+                        setError(result.message);
+                      }
+                      return;
+                    case "definite":
+                      if (open) {
+                        setDeletePhase("idle");
+                        setDeleteError(result.message);
+                        setInfo(null);
+                      } else {
+                        setError(result.message);
+                      }
+                      void easypwsApi.listWatchlist()
+                        .then((data) => applyItems(data.items))
+                        .catch(() => undefined);
+                      return;
+                    default: {
+                      const unreachable: never = result;
+                      return unreachable;
                     }
                   }
                 });

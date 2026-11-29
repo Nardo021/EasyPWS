@@ -26,6 +26,7 @@ const TEST_PACKAGES = [
   "@easypws/services",
   "@easypws/telegram",
   "@easypws/lite",
+  "@easypws/web",
 ];
 
 const LIBRARY_FILTER = "./packages/*";
