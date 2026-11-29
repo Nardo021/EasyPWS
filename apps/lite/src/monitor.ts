@@ -50,10 +50,10 @@ export function alertText(
   target: number | null,
 ): string {
   if (kind === "price_drop" && previous !== null) {
-    return `API 报告价下降 ${money(previous)} → ${money(price)}。不是官方核验价。`;
+    return `降到 $${money(price)}（之前 $${money(previous)}）`;
   }
   if (kind === "target_crossed" && target !== null) {
-    return `API 报告价达到目标价 ${money(target)}，现报 ${money(price)}。不是官方核验价。`;
+    return `达到目标价 $${money(target)}`;
   }
   return "有一条未发送的价格记录。";
 }

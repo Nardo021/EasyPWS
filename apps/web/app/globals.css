@@ -108,12 +108,82 @@ button.danger {
   border-top: 1px solid var(--line);
 }
 
+.top {
+  display: block;
+}
+
 .item {
   display: grid;
-  grid-template-columns: 1fr auto;
   gap: 0.75rem;
   padding: 1rem 0;
   border-bottom: 1px solid var(--line);
+}
+
+.price-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55rem;
+  margin: 0.35rem 0;
+}
+
+.price-line .price,
+.price {
+  font-size: 1.45rem;
+  font-weight: 700;
+  text-align: left;
+}
+
+.was {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.save {
+  color: #062016;
+  background: var(--accent);
+  border-radius: 999px;
+  padding: 0.1rem 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+
+button.text {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  font-weight: 650;
+  text-align: left;
+}
+
+.target-row input {
+  max-width: 8rem;
+  min-width: 0;
+}
+
+.note {
+  color: var(--muted);
+  margin-top: 2rem;
+}
+
+.dialog {
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid rgba(255, 123, 114, 0.45);
+  border-radius: 14px;
+  background: rgba(40, 16, 16, 0.55);
+}
+
+.dialog h2 {
+  margin: 0 0 0.4rem;
+  font-size: 1.1rem;
+}
+
+.dialog-actions {
+  display: flex;
+  gap: 0.5rem;
+  margin-top: 0.8rem;
 }
 
 .item h3 {
@@ -127,17 +197,11 @@ button.danger {
   line-height: 1.45;
 }
 
-.price {
-  font-size: 1.35rem;
-  font-weight: 700;
-  text-align: right;
-}
-
 .actions {
   display: flex;
   gap: 0.4rem;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   margin-top: 0.5rem;
 }
 
@@ -174,12 +238,17 @@ button.danger {
 }
 
 @media (max-width: 720px) {
-  .item {
-    grid-template-columns: 1fr;
+  main {
+    padding: 1.25rem 1rem 3rem;
   }
-  .price,
-  .actions {
-    text-align: left;
-    justify-content: flex-start;
+  .actions,
+  .dialog-actions,
+  .row {
+    align-items: stretch;
+  }
+  .actions button,
+  .dialog-actions button,
+  .row button {
+    flex: 1 1 auto;
   }
 }

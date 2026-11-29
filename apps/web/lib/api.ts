@@ -1,4 +1,6 @@
-const API_BASE = process.env["NEXT_PUBLIC_API_URL"]?.replace(/\/$/, "") ?? "";
+import { parseRemovalResponse, type RemovalVerdict } from "./deletion";
+
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
 
 export function getStoredToken(): string {
   if (typeof window === "undefined") {
@@ -37,26 +39,37 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     if (response.status === 401) {
-      throw new Error("未授权：请粘贴 API 日志中的 BOOTSTRAP_TOKEN 并保存");
+      throw new Error("未授权。请保存访问令牌后再试。");
     }
     const text = await response.text();
     try {
       const json = JSON.parse(text) as { message?: string };
-      throw new Error(json.message || text || `HTTP ${response.status}`);
+      throw new Error(json.message || "服务没有返回结果。");
     } catch (err) {
+      if (err instanceof SyntaxError) {
+        throw new Error("服务没有返回结果。", { cause: err });
+      }
       if (err instanceof Error && err.message !== text) {
         throw err;
       }
       throw new Error(text || `HTTP ${response.status}`, { cause: err });
     }
   }
-  return response.json() as Promise<T>;
+  const body = await response.text();
+  try {
+    return JSON.parse(body) as T;
+  } catch (err) {
+    throw new Error("服务没有返回结果。", { cause: err });
+  }
 }
 
 export interface WatchlistItem {
   watchlistItemId: string;
   listingId: string;
   productName: string;
+  brand?: string;
+  size?: string;
+  sku?: string;
   retailer: string;
   productUrl: string;
   currentPrice?: number;
@@ -125,7 +138,21 @@ export const easypwsApi = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
-  remove: (id: string) => api(`/watchlists/items/${id}`, { method: "DELETE" }),
+  remove: async (id: string): Promise<RemovalVerdict> => {
+    try {
+      const token = getStoredToken();
+      const response = await fetch(`${API_BASE}/api/v1/watchlists/items/${id}`, {
+        method: "DELETE",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      return parseRemovalResponse(response.status, await response.text());
+    } catch {
+      return { kind: "ambiguous", status: null };
+    }
+  },
   refresh: (id: string) =>
     api(`/watchlists/items/${id}/refresh`, { method: "POST" }),
   setTarget: (id: string, targetPrice: number) =>

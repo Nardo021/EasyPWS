@@ -9,6 +9,9 @@ export interface WatchItem {
   watchlistItemId: string;
   listingId: string;
   productName: string;
+  brand?: string;
+  size?: string;
+  sku?: string;
   retailer: "coles";
   productUrl: string;
   currentPrice?: number;
@@ -35,6 +38,8 @@ interface ProductRow {
   id: string;
   retailer_product_id: string;
   name: string;
+  brand: string | null;
+  size: string | null;
   product_url: string;
   image_url: string | null;
   current_price: number | null;
@@ -94,6 +99,9 @@ export async function toWatchItem(env: Env, row: ProductRow): Promise<WatchItem>
     watchlistItemId: row.id,
     listingId: row.id,
     productName: row.name,
+    ...(row.brand ? { brand: row.brand } : {}),
+    ...(row.size ? { size: row.size } : {}),
+    sku: row.retailer_product_id,
     retailer: "coles",
     productUrl: row.product_url,
     ...(current !== undefined ? { currentPrice: current } : {}),
@@ -120,7 +128,7 @@ export async function toWatchItem(env: Env, row: ProductRow): Promise<WatchItem>
   };
 }
 
-const SELECT_ROW = `SELECT id, retailer_product_id, name, product_url, image_url, current_price,
+const SELECT_ROW = `SELECT id, retailer_product_id, name, brand, size, product_url, image_url, current_price,
   regular_price, promotion_type, in_stock, availability_known, source_label, price_note,
   retrieved_at, target_price, monitoring_status FROM watched_products`;
 
@@ -146,6 +154,7 @@ interface StoredWatch {
   target_price: number | null;
   current_price: number | null;
   monitoring_status: string;
+  name: string;
 }
 
 export interface RefreshSnapshot {
@@ -169,7 +178,7 @@ function usablePrice(product: MappedOmkarProduct): number | null {
 
 export async function readSkuSnapshot(env: Env, retailerProductId: string): Promise<StoredWatch | null> {
   return env.DB.prepare(
-    `SELECT id, revision, target_price, current_price, monitoring_status
+    `SELECT id, revision, target_price, current_price, monitoring_status, name
      FROM watched_products WHERE retailer_product_id = ? AND store_id = ?`,
   )
     .bind(retailerProductId, COLES_MARRICKVILLE_STORE_ID)

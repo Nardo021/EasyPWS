@@ -1,7 +1,7 @@
+import { telegramHtmlSafe } from "./html.js";
 import { configured, type TelegramEnv } from "./index.js";
 
 const STORE_ID = "4166";
-const STORE_LABEL = "Coles Marrickville";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const ALLOWED = new Set([
   "transitionId",
@@ -145,31 +145,41 @@ export function parseOwnerAlert(input: unknown): OwnerAlert | null {
   };
 }
 
-export function formatOwnerAlert(alert: OwnerAlert): string {
-  const previous = alert.previousPrice.toFixed(2);
-  const current = alert.currentPrice.toFixed(2);
-  const reduction = ((alert.previousPrice - alert.currentPrice) / alert.previousPrice) * 100;
-  const when = new Intl.DateTimeFormat("zh-CN", {
+function esc(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function compactStamp(iso: string): string {
+  const date = new Date(iso);
+  const parts = new Intl.DateTimeFormat("en-AU", {
     timeZone: "Australia/Sydney",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
+    month: "numeric",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
     hourCycle: "h23",
-  }).format(new Date(alert.observedAt));
+  }).formatToParts(date);
+  const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
+  return `${pick("month")}月${pick("day")}日 ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
+}
+
+export function formatOwnerAlert(alert: OwnerAlert): string {
+  const previous = alert.previousPrice.toFixed(2);
+  const current = alert.currentPrice.toFixed(2);
+  const reduction = Math.round(((alert.previousPrice - alert.currentPrice) / alert.previousPrice) * 100);
   const lines = [
-    "EasyPWS 价格提醒",
-    alert.productName,
-    `门店：${STORE_LABEL}（${STORE_ID}）`,
-    `报告价：A$${previous} → A$${current}（下降 ${reduction.toFixed(1)}%）`,
+    "<b>价格提醒</b>",
+    `<b>${esc(alert.productName)}</b>`,
+    `$${current}（之前 $${previous}）`,
+    `-${reduction}%`,
   ];
   if (alert.targetCrossed && alert.targetPrice !== null) {
-    lines.push(`已达到目标价 A$${alert.targetPrice.toFixed(2)}`);
+    lines.push(`已达到目标价 $${alert.targetPrice.toFixed(2)}`);
   }
-  lines.push(`观察时间（悉尼）：${when}`);
-  lines.push("这是第三方 API 报告价，不是 Coles 官方核验价。");
-  lines.push(alert.productUrl);
+  lines.push(`${compactStamp(alert.observedAt)} · 报告价，不是 Coles 官方核验价`);
+  if (/^https:\/\/www\.coles\.com\.au\/product\/[A-Za-z0-9_-]{1,180}$/.test(alert.productUrl)) {
+    lines.push(`<a href="${alert.productUrl}">查看商品</a>`);
+  }
   return lines.join("\n");
 }
 
@@ -178,7 +188,7 @@ export async function sendOwnerPlainText(
   text: string,
   fetcher: typeof fetch = fetch,
 ): Promise<"sent" | "failed" | "unknown"> {
-  if (!configured(env) || text.length < 1 || text.length > 3500 || /<\s*\/?[a-z]/i.test(text)) {
+  if (!configured(env) || !telegramHtmlSafe(text)) {
     return "failed";
   }
   const controller = new AbortController();
@@ -190,7 +200,9 @@ export async function sendOwnerPlainText(
       body: JSON.stringify({
         chat_id: env.TELEGRAM_OWNER_CHAT_ID,
         text,
+        parse_mode: "HTML",
         disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       }),
       signal: controller.signal,
     });

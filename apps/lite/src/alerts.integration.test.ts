@@ -336,8 +336,9 @@ test("local D1 commits transitions atomically and delivers once", { timeout: 180
     const dispatched = await dispatchOutbox(env);
     assert.equal(dispatched.inspected, 2);
     assert.equal(sends.length, 2);
-    assert.match(sends[0] ?? "", /A\$5\.00 → A\$3\.00/);
-    assert.match(sends[0] ?? "", /已达到目标价 A\$4\.00/);
+    assert.match(sends[0] ?? "", /\$3\.00（之前 \$5\.00）/);
+    assert.match(sends[0] ?? "", /已达到目标价 \$4\.00/);
+    assert.equal((sends[0] ?? "").includes("4166"), false);
     assert.equal((sends[0] ?? "").includes(OWNER), false);
     assert.equal(await count(telegram.db, "SELECT COUNT(*) AS n FROM telegram_alert_deliveries WHERE status = 'sent'"), 2);
     await dispatchOutbox(env);

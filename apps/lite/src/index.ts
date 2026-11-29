@@ -209,7 +209,7 @@ async function route(request: Request, env: Env, url: URL, owner: string | null)
       throw new HttpError(400, "请明确开启或关闭提醒");
     }
     if (body["enabled"] === true && body["acknowledged"] !== true) {
-      throw new HttpError(400, "请先确认价格是第三方报告价，不是 Coles 官方核验价");
+      throw new HttpError(400, "请先勾选确认。价格不是官方核验价。");
     }
     await setTelegramAlerts(env, body["enabled"], new Date().toISOString());
     return json({ enabled: body["enabled"] });

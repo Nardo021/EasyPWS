@@ -1,7 +1,6 @@
 import {
   classifyQuote,
   COLES_MARRICKVILLE_STORE_ID,
-  parseColesProductId,
   trustedUtcMs,
   type FreshnessVerdict,
   type SourceAge,
@@ -12,12 +11,19 @@ import {
   HttpError,
   omkarMode,
   searchReported,
-  sourceCopy,
-  STORE_NAME,
   type Env,
 } from "./catalogue.js";
 import { DB_NOW_SQL, managementFenceOpen, type ManagementFence } from "./fence.js";
 import { sydneyDay } from "./monitor.js";
+import {
+  balancedHtml,
+  compactStamp,
+  esc,
+  fitListing,
+  money,
+  productCardPair,
+  titledName,
+} from "./present.js";
 
 export const TELEGRAM_QUERY_BUDGET = 5;
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -25,7 +31,7 @@ const CACHE_MAX_ROWS = 32;
 const SEARCH_LIMIT = 5;
 const STORED_LIMIT = 8;
 const MAX_TEXT = 3500;
-const DISCLAIMER = "API 报告价，不是 Coles 官方核验价。";
+const DISCLAIMER = "不是 Coles 官方核验价。";
 
 export type QueryStatus =
   | "ok"
@@ -37,9 +43,19 @@ export type QueryStatus =
   | "not_found"
   | "rejected";
 
+/**
+ * telegram-html-v1. `text` is always plain so an older Telegram worker shows it literally.
+ * Deploy Telegram before Price. Roll Price back before Telegram.
+ * Do not roll back the rotated webhook secret.
+ */
+export const TELEGRAM_HTML_V1 = "telegram-html-v1";
+
 export interface PriceQueryReply {
   status: QueryStatus;
+  /** Plain text. Safe for a Telegram worker that does not understand format. */
   text: string;
+  format?: typeof TELEGRAM_HTML_V1;
+  html?: string;
 }
 
 type LiveOperation = "search" | "price";
@@ -56,6 +72,8 @@ interface QueryInput {
 interface CachedItem {
   sku: string;
   name: string;
+  brand?: string;
+  size?: string;
   price: number;
   regular: number | null;
   sourceTimestamp: string | null;
@@ -77,13 +95,26 @@ const STATUSES = new Set<QueryStatus>([
   "rejected",
 ]);
 
-function reply(status: QueryStatus, text: string): PriceQueryReply {
-  return { status, text: clip(text) };
+function reply(status: QueryStatus, text: string, html?: string): PriceQueryReply {
+  const plainText = boundedPlain(text);
+  const marked = html && balancedHtml(html, MAX_TEXT) ? html : undefined;
+  return marked
+    ? { status, text: plainText, format: TELEGRAM_HTML_V1, html: marked }
+    : { status, text: plainText };
 }
 
-function clip(text: string): string {
-  const clean = plain(text, MAX_TEXT);
-  return clean.length > 0 ? clean : "查询结果无法使用。";
+function boundedPlain(text: string): string {
+  const trimmed = plain(text, text.length);
+  if (trimmed.length === 0) {
+    return "查询结果无法使用。";
+  }
+  if (trimmed.length <= MAX_TEXT) {
+    return trimmed;
+  }
+  const cut = trimmed.slice(0, MAX_TEXT);
+  const line = cut.lastIndexOf("\n");
+  const bounded = (line > 0 ? cut.slice(0, line) : "查询结果无法使用。").trim();
+  return bounded.length > 0 ? bounded : "查询结果无法使用。";
 }
 
 function plain(value: string, max: number): string {
@@ -95,40 +126,9 @@ function plain(value: string, max: number): string {
     }
   }
   const trimmed = cleaned.trim();
-  if (trimmed.length <= max) {
-    return trimmed;
-  }
-  return `${trimmed.slice(0, max)}…`;
+  return trimmed.length <= max ? trimmed : trimmed.slice(0, max).trim();
 }
 
-function aud(value: number): string {
-  return `AUD ${value.toFixed(2)}`;
-}
-
-function sydneyStamp(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return "时间未知";
-  }
-  const formatted = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Australia/Sydney",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).format(date);
-  return `${formatted} Australia/Sydney`;
-}
-
-function colesLink(sku: string): string | null {
-  if (!/^[1-9]\d{0,11}$/.test(sku)) {
-    return null;
-  }
-  const canonical = `https://www.coles.com.au/product/${sku}`;
-  return parseColesProductId(canonical) === sku ? canonical : null;
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -140,31 +140,31 @@ function isReply(value: QueryInput | PriceQueryReply): value is PriceQueryReply 
 
 function parseInput(value: unknown): QueryInput | PriceQueryReply {
   if (!isRecord(value)) {
-    return reply("invalid", "查询参数无法使用。没有请求价格源。");
+    return reply("invalid", "查询参数无法使用。");
   }
   for (const key of Object.keys(value)) {
     if (key !== "operation" && key !== "argument" && key !== "requestKey") {
-      return reply("invalid", "查询参数无法使用。没有请求价格源。");
+      return reply("invalid", "查询参数无法使用。");
     }
   }
   if ("argument" in value && typeof value["argument"] !== "string") {
-    return reply("invalid", "查询参数无法使用。没有请求价格源。");
+    return reply("invalid", "查询参数无法使用。");
   }
   if ("requestKey" in value && typeof value["requestKey"] !== "string") {
-    return reply("invalid", "查询参数无法使用。没有请求价格源。");
+    return reply("invalid", "查询参数无法使用。");
   }
   const operation = value["operation"];
   if (operation !== "search" && operation !== "price" && operation !== "watchlist"
     && operation !== "history" && operation !== "deals") {
-    return reply("invalid", "不支持这个查询。没有请求价格源。");
+    return reply("invalid", "不支持这个查询。");
   }
   const argument = typeof value["argument"] === "string" ? value["argument"].trim() : "";
   const requestKey = typeof value["requestKey"] === "string" ? value["requestKey"] : "";
   if (argument.length > 80 || requestKey.length > 64) {
-    return reply("invalid", "查询参数过长。没有请求价格源。");
+    return reply("invalid", "查询参数过长。");
   }
   if ((operation === "watchlist" || operation === "deals") && argument.length > 0) {
-    return reply("invalid", "这个命令不接受参数。没有请求价格源。");
+    return reply("invalid", "这个命令不接受参数。");
   }
   return { operation, argument, requestKey };
 }
@@ -172,12 +172,12 @@ function parseInput(value: unknown): QueryInput | PriceQueryReply {
 function liveArgument(operation: LiveOperation, argument: string): PriceQueryReply | string {
   if (operation === "search") {
     if (argument.length < 2 || argument.length > 80) {
-      return reply("invalid", "搜索词需要 2 到 80 个字符。没有请求价格源。");
+      return reply("invalid", "搜索词需要 2 到 80 个字符。");
     }
     return argument.replace(/\s+/g, " ").toLowerCase();
   }
   if (!/^[1-9]\d{0,11}$/.test(argument)) {
-    return reply("invalid", "SKU 必须是数字商品编号。没有请求价格源。");
+    return reply("invalid", "SKU 必须是数字商品编号。");
   }
   return argument;
 }
@@ -397,9 +397,13 @@ function parseCached(payload: string): CachedPayload | null {
     if (typeof sourceTimestamp === "string" && sourceTimestamp.length > 40) {
       return null;
     }
+    const brand = typeof item["brand"] === "string" ? plain(item["brand"], 40) : "";
+    const size = typeof item["size"] === "string" ? plain(item["size"], 40) : "";
     items.push({
       sku: item["sku"],
       name: plain(item["name"], 80),
+      ...(brand ? { brand } : {}),
+      ...(size ? { size } : {}),
       price: item["price"],
       regular,
       sourceTimestamp,
@@ -490,36 +494,41 @@ function evidenceSentence(item: CachedItem, retrievedAt: string, assessedAt: str
   });
   const source = classified.sourceTimestampState === "present" && item.sourceTimestamp
     && trustedUtcMs(item.sourceTimestamp) !== null
-    ? `来源时间 ${sydneyStamp(item.sourceTimestamp)}`
+    ? `来源时间 ${compactStamp(item.sourceTimestamp)}`
     : sourceStateLabel(classified.sourceTimestampState);
   return `${source}。${sourceAgeLabel(classified.sourceAge)}。${freshnessLabel(classified.freshness)}。`;
 }
 
-function formatLive(items: CachedItem[], retrievedAt: string, cached: boolean, assessedAt: string): string {
-  const copy = sourceCopy(true);
-  const lines = [
-    cached
-      ? "本地缓存未超过 10 分钟。这不代表价格源仍然最新。本次没有请求价格源。"
-      : "本次向价格源请求了 1 次，没有自动重试。",
-    `门店 ${COLES_MARRICKVILLE_STORE_ID} ${STORE_NAME}`,
-    `取回时间 ${sydneyStamp(retrievedAt)}`,
-    `来源：${copy.sourceLabel}。${DISCLAIMER}`,
-  ];
-  for (const item of items.slice(0, SEARCH_LIMIT)) {
-    const link = colesLink(item.sku);
-    const regular = item.regular !== null && item.regular > item.price ? `，记录原价 ${aud(item.regular)}` : "";
-    lines.push(`${plain(item.name, 80)}｜SKU ${item.sku}｜${aud(item.price)}${regular}`);
-    lines.push(evidenceSentence(item, retrievedAt, assessedAt));
-    if (link) {
-      lines.push(link);
-    }
-  }
-  return lines.join("\n");
+function formatLive(
+  items: CachedItem[],
+  retrievedAt: string,
+  cached: boolean,
+  assessedAt: string,
+  operation: LiveOperation,
+): { text: string; html: string } {
+  const shown = items.slice(0, SEARCH_LIMIT);
+  const evidences = shown.map((item) => evidenceSentence(item, retrievedAt, assessedAt));
+  const shared = evidences.length > 0 && evidences.every((item) => item === evidences[0]) ? evidences[0] ?? "" : "";
+  const taken = cached ? "10 分钟内缓存，不代表仍是最新价格" : "刚刚取回";
+  const note = [`${compactStamp(retrievedAt)} 取回 · ${taken}`, DISCLAIMER, shared].filter((part) => part.length > 0).join("\n");
+  const cards = shown.map((item, index) => productCardPair({
+    name: titledName(item.name, item.brand, item.size),
+    sku: item.sku,
+    price: item.price,
+    regular: item.regular,
+    when: null,
+    whenLabel: "",
+    detail: shared ? null : evidences[index] ?? null,
+  }));
+  const title = operation === "search" ? (count: number) => `搜索 · ${count} 件` : () => "价格";
+  return fitListing(title, note, cards, MAX_TEXT);
 }
 
 function toCachedItem(product: {
   retailerProductId: string;
   name: string;
+  brand?: string | null;
+  size?: string | null;
   currentPrice: number | null;
   regularPrice: number | null;
   sourceTimestamp: string | null;
@@ -532,9 +541,13 @@ function toCachedItem(product: {
   if (!/^[1-9]\d{0,11}$/.test(product.retailerProductId)) {
     return null;
   }
+  const brand = product.brand ? plain(product.brand, 40) : "";
+  const size = product.size ? plain(product.size, 40) : "";
   return {
     sku: product.retailerProductId,
     name: plain(product.name, 80),
+    ...(brand ? { brand } : {}),
+    ...(size ? { size } : {}),
     price: product.currentPrice,
     regular: typeof product.regularPrice === "number" && Number.isFinite(product.regularPrice)
       && product.regularPrice >= 0
@@ -551,7 +564,7 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
     return argument;
   }
   if (!/^[0-9a-f]{64}$/.test(input.requestKey)) {
-    return reply("invalid", "查询身份无法使用。没有请求价格源。");
+    return reply("invalid", "查询身份无法使用。");
   }
   const mode = omkarMode(env);
   if (mode !== "live") {
@@ -562,16 +575,16 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   try {
     claim = await claimTelegramIdentity(env, input.requestKey, operation, argumentDigest, now);
   } catch {
-    return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
+    return reply("provider_error", "查询身份没有确认，已停止。没有自动重试。");
   }
   if (claim === "replay") {
-    return reply("rejected", "这条查询已经处理过。没有再次请求价格源，也没有把旧缓存当作新的当前价格。");
+    return reply("rejected", "这条查询已经处理过。没有把旧缓存当作新的当前价格。");
   }
   if (claim === "mismatch") {
-    return reply("rejected", "这条查询身份和参数不一致，已拒绝。没有请求价格源。");
+    return reply("rejected", "这条查询身份和参数不一致，已拒绝。");
   }
   if (claim === "ambiguous" || claim === "fenced") {
-    return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
+    return reply("provider_error", "查询身份没有确认，已停止。没有自动重试。");
   }
   if (claim !== "claimed") {
     const unreachable: never = claim;
@@ -581,25 +594,26 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   const cacheKey = await digest(`${operation}|${COLES_MARRICKVILLE_STORE_ID}|${argument}`);
   const cached = await readCache(env, cacheKey, assessedAt);
   if (cached && cached !== "expired" && cached !== "invalid") {
-    return reply("ok", formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString()));
+    const rendered = formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString(), operation);
+    return reply("ok", rendered.text, rendered.html);
   }
   let gate: "reserved" | "replay" | "quota" | "ambiguous" | "fenced";
   try {
     gate = await reserveTelegramAttempt(env, input.requestKey, operation, now);
   } catch {
-    return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
+    return reply("provider_error", "查询额度没有确认，已停止。没有自动重试。");
   }
   if (gate === "replay") {
-    return reply("rejected", "这条查询已经处理过。没有再次请求价格源，也没有把旧缓存当作新的当前价格。");
+    return reply("rejected", "这条查询已经处理过。没有把旧缓存当作新的当前价格。");
   }
   if (gate === "quota") {
     if (cached === "expired") {
       return reply("stale", "缓存已过期，今日未缓存查询额度已用完。没有把旧价格当作当前价格。");
     }
-    return reply("quota", "今日 Telegram 未缓存请求已用完 5 次。搜索、价格、确认后的加入和刷新共用这次数。这次没有请求价格源。这不是全局供应商额度上限。");
+    return reply("quota", "今日 Telegram 未缓存请求已用完 5 次。搜索、价格、确认后的加入和刷新共用这次数。这不是全局供应商额度上限。");
   }
   if (gate === "ambiguous" || gate === "fenced") {
-    return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
+    return reply("provider_error", "查询额度没有确认，已停止。没有自动重试。");
   }
   if (gate !== "reserved") {
     const unreachable: never = gate;
@@ -624,7 +638,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
       }
       const payload = { retrievedAt, items };
       await writeCache(env, cacheKey, payload);
-      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt));
+      const rendered = formatLive(items, retrievedAt, false, retrievedAt, operation);
+      return reply("ok", rendered.text, rendered.html);
     } else {
       const loaded = await detailsReported(env, argument);
       const retrievedAt = new Date().toISOString();
@@ -642,7 +657,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
       }
       const payload = { retrievedAt, items };
       await writeCache(env, cacheKey, payload);
-      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt));
+      const rendered = formatLive(items, retrievedAt, false, retrievedAt, operation);
+      return reply("ok", rendered.text, rendered.html);
     }
   } catch (error) {
     if (error instanceof HttpError) {
@@ -664,6 +680,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
 interface StoredRow {
   retailer_product_id: string;
   name: string;
+  brand: string | null;
+  size: string | null;
   product_url: string;
   current_price: number | null;
   regular_price: number | null;
@@ -672,43 +690,45 @@ interface StoredRow {
   retrieved_at: string | null;
 }
 
-function storedLine(row: StoredRow): string {
-  const sku = row.retailer_product_id;
-  const price = typeof row.current_price === "number" ? aud(row.current_price) : "无可用价格";
-  const when = row.retrieved_at ? sydneyStamp(row.retrieved_at) : "无取回时间";
-  const link = colesLink(sku);
-  const note = plain(row.price_note, 80);
-  return [
-    `${plain(row.name, 80)}｜SKU ${plain(sku, 16)}｜${price}`,
-    `门店 ${COLES_MARRICKVILLE_STORE_ID}｜取回 ${when}｜来源 ${plain(row.source_label, 40)}`,
-    note,
-    link ?? "没有可用的 Coles 商品链接",
-  ].join("\n");
+function storedCard(row: StoredRow, whenLabel: string) {
+  return productCardPair({
+    name: titledName(row.name, row.brand, row.size),
+    sku: row.retailer_product_id,
+    price: typeof row.current_price === "number" ? row.current_price : null,
+    regular: typeof row.regular_price === "number" ? row.regular_price : null,
+    when: row.retrieved_at,
+    whenLabel,
+  });
 }
 
 async function watchlist(env: Env): Promise<PriceQueryReply> {
   const rows = await env.DB.prepare(
-    `SELECT retailer_product_id, name, product_url, current_price, regular_price,
+    `SELECT retailer_product_id, name, brand, size, product_url, current_price, regular_price,
             source_label, price_note, retrieved_at
      FROM watched_products WHERE store_id = ?
      ORDER BY created_at DESC LIMIT ?`,
   ).bind(COLES_MARRICKVILLE_STORE_ID, STORED_LIMIT).all<StoredRow>();
   if (rows.results.length === 0) {
-    return reply("ok", "收藏是空的。本次没有请求价格源，也没有修改收藏。");
+    return reply("ok", "收藏是空的。");
   }
-  const lines = ["已保存的收藏。本次没有请求价格源，也没有修改记录。", ...rows.results.map(storedLine)];
-  return reply("ok", lines.join("\n"));
+  const rendered = fitListing(
+    (shown) => `收藏 · ${shown} 件`,
+    DISCLAIMER,
+    rows.results.map((row) => storedCard(row, "已记录报价")),
+    MAX_TEXT,
+  );
+  return reply("ok", rendered.text, rendered.html);
 }
 
 async function history(env: Env, argument: string): Promise<PriceQueryReply> {
   if (!/^[1-9]\d{0,11}$/.test(argument)) {
-    return reply("invalid", "历史查询需要数字 SKU。没有请求价格源。");
+    return reply("invalid", "历史查询需要数字 SKU。");
   }
   const product = await env.DB.prepare(
     `SELECT id, name FROM watched_products WHERE retailer_product_id = ? AND store_id = ?`,
   ).bind(argument, COLES_MARRICKVILLE_STORE_ID).first<{ id: string; name: string }>();
   if (!product) {
-    return reply("not_found", "收藏里没有这个商品。本次没有请求价格源，也没有新增收藏。");
+    return reply("not_found", "收藏里没有这个商品。");
   }
   const rows = await env.DB.prepare(
     `SELECT observed_at, price FROM price_observations
@@ -717,21 +737,44 @@ async function history(env: Env, argument: string): Promise<PriceQueryReply> {
   ).bind(product.id, STORED_LIMIT).all<{ observed_at: string; price: number }>();
   const points = [...rows.results].reverse();
   if (points.length === 0) {
-    return reply("unavailable", `SKU ${argument} 没有已保存的价格记录。本次没有请求价格源。`);
+    return reply("unavailable", `SKU ${argument} 没有已保存的价格记录。`);
   }
-  const lines = [
-    `${plain(product.name, 80)}｜SKU ${argument}`,
-    `门店 ${COLES_MARRICKVILLE_STORE_ID} ${STORE_NAME}`,
+  const name = titledName(product.name);
+  const head = [
+    name,
+    `SKU ${argument}`,
     `已保存的历史记录。${DISCLAIMER}`,
-    "这些记录没有价格源时间。它们是已保存的观察，不是当前价格。",
-    ...points.map((point) => `记录时间 ${sydneyStamp(point.observed_at)}｜${aud(point.price)}`),
+    "这些是已保存的观察，不是当前价格。",
   ];
-  return reply("ok", lines.join("\n"));
+  const htmlHead = [
+    `<b>${esc(name.length > 0 ? name : "未命名商品")}</b>`,
+    `SKU ${esc(argument)}`,
+    `已保存的历史记录。${DISCLAIMER}`,
+    "这些是已保存的观察，不是当前价格。",
+  ];
+  const lines = points.map((point) => `记录时间 ${compactStamp(point.observed_at)} · ${money(point.price)}`);
+  let kept = lines.length;
+  let text = "";
+  let html = "";
+  while (kept >= 0) {
+    const omitted = lines.length - kept;
+    const tail = omitted > 0 ? [`还有 ${omitted} 条更早的记录未显示。`] : [];
+    text = [...head, ...lines.slice(lines.length - kept), ...tail].join("\n");
+    html = [...htmlHead, ...lines.slice(lines.length - kept), ...tail].join("\n");
+    if (text.length <= MAX_TEXT && balancedHtml(html, MAX_TEXT)) {
+      break;
+    }
+    kept -= 1;
+  }
+  if (kept < 0 || text.length > MAX_TEXT || !balancedHtml(html, MAX_TEXT)) {
+    return reply("ok", "结果太长，无法完整显示。");
+  }
+  return reply("ok", text, html);
 }
 
 async function deals(env: Env): Promise<PriceQueryReply> {
   const rows = await env.DB.prepare(
-    `SELECT retailer_product_id, name, product_url, current_price, regular_price,
+    `SELECT retailer_product_id, name, brand, size, product_url, current_price, regular_price,
             source_label, price_note, retrieved_at
      FROM watched_products
      WHERE store_id = ?
@@ -741,15 +784,15 @@ async function deals(env: Env): Promise<PriceQueryReply> {
      ORDER BY created_at DESC LIMIT ?`,
   ).bind(COLES_MARRICKVILLE_STORE_ID, STORED_LIMIT).all<StoredRow>();
   if (rows.results.length === 0) {
-    return reply("ok", "收藏里没有已记录的折扣。本次没有请求价格源，也没有修改记录。");
+    return reply("ok", "收藏里没有已记录的折扣。");
   }
-  const lines = ["收藏中已记录的折扣。这不是 Coles 官方核验特价。本次没有请求价格源。"];
-  for (const row of rows.results) {
-    const current = row.current_price ?? 0;
-    const regular = row.regular_price ?? 0;
-    lines.push(`${storedLine(row)}\n记录折扣 ${aud(regular)} → ${aud(current)}`);
-  }
-  return reply("ok", lines.join("\n"));
+  const rendered = fitListing(
+    (shown) => `🔥 收藏优惠 · ${shown} 件`,
+    DISCLAIMER,
+    rows.results.map((row) => storedCard(row, "已记录报价")),
+    MAX_TEXT,
+  );
+  return reply("ok", rendered.text, rendered.html);
 }
 
 export function acceptQueryReply(value: unknown): PriceQueryReply | null {
@@ -769,6 +812,14 @@ export function acceptQueryReply(value: unknown): PriceQueryReply | null {
     if (code !== 10 && (code < 32 || code === 127)) {
       return null;
     }
+  }
+  const format = value["format"];
+  const html = value["html"];
+  if (format === undefined && html === undefined) {
+    return { status: status as QueryStatus, text };
+  }
+  if (format === TELEGRAM_HTML_V1 && typeof html === "string" && balancedHtml(html, MAX_TEXT)) {
+    return { status: status as QueryStatus, text, format: TELEGRAM_HTML_V1, html };
   }
   return { status: status as QueryStatus, text };
 }

@@ -3,7 +3,7 @@ import "./globals.css";
 
 export const metadata = {
   title: "EasyPWS",
-  description: "Easy Price Watch Service — self-hosted price monitoring",
+  description: "看价格、优惠和历史",
 };
 
 export default function RootLayout({ children }: { children: ReactNode }) {

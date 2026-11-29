@@ -227,7 +227,8 @@ export default {
     assert.ok(sent);
     assert.equal(new URL(sent.url).pathname, `/bot${TOKEN}/sendMessage`);
     assert.equal(sent.body["chat_id"], OWNER);
-    assert.equal(Object.hasOwn(sent.body, "parse_mode"), false);
+    assert.equal(sent.body["parse_mode"], "HTML");
+    assert.equal(sent.body["disable_web_page_preview"], true);
     const row = await (await telegram.getEnv()).DB.prepare(
       "SELECT status FROM telegram_alert_deliveries WHERE transition_id = ?",
     ).bind(transitionId).first<{ status: string }>();
