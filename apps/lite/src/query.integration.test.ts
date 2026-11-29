@@ -771,7 +771,15 @@ test("both private RPC directions work across two local workers", { timeout: 180
       hosts.push(host);
       if (host.endsWith("rapidapi.com")) {
         providerCalls += 1;
-        return new Response(JSON.stringify({ products: [MILK] }), {
+        const url = new URL(raw);
+        const requested = url.searchParams.get("product");
+        const product = {
+          ...MILK,
+          ...(requested ? { id: Number(requested) } : {}),
+          last_updated: new Date().toISOString(),
+        };
+        const body = url.pathname.includes("/products/search") ? { products: [product] } : product;
+        return new Response(JSON.stringify(body), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -828,7 +836,7 @@ test("both private RPC directions work across two local workers", { timeout: 180
         id, retailer_product_id, store_id, name, product_url, current_price, regular_price,
         promotion_type, promotion_kind, in_stock, availability_known, source_label, price_note,
         monitoring_status, notification_eligible, created_at
-      ) VALUES ('watch-rpc', '1251527', '4166', 'Test Milk', ?, 3.3, 5.5, 'special', 'percent_off', 1, 1, ?, ?, 'active', 0, ?)`,
+      ) VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '1251527', '4166', 'Test Milk', ?, 3.3, 5.5, 'special', 'percent_off', 1, 1, ?, ?, 'active', 0, ?)`,
     ).bind(
       "https://www.coles.com.au/product/1251527",
       "Omkar Hosted API",
@@ -839,7 +847,7 @@ test("both private RPC directions work across two local workers", { timeout: 180
       `INSERT INTO price_transitions (
         id, observation_key, product_id, store_id, product_name, product_url,
         previous_price, price, target_price, price_drop, target_crossed, observed_at, created_at
-      ) VALUES (?, ?, 'watch-rpc', '4166', 'Test Milk', ?, 5.5, 3.3, NULL, 1, 0, ?, ?)`,
+      ) VALUES (?, ?, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', '4166', 'Test Milk', ?, 5.5, 3.3, NULL, 1, 0, ?, ?)`,
     ).bind(transitionId, transitionId, "https://www.coles.com.au/product/1251527", at, at).run();
     await priceDb.prepare(
       `INSERT INTO notification_outbox (transition_id, status, consent_epoch, created_at, updated_at)
@@ -847,7 +855,7 @@ test("both private RPC directions work across two local workers", { timeout: 180
     ).bind(transitionId, at, at).run();
     for (let index = 0; index < 15; index += 1) {
       await priceDb.prepare(
-        "INSERT INTO monitor_attempts (day, product_id, outcome, created_at) VALUES (?, 'watch-rpc', 'preserved', ?)",
+        "INSERT INTO monitor_attempts (day, product_id, outcome, created_at) VALUES (?, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'preserved', ?)",
       ).bind(day, at).run();
     }
     // Calling the binding from the Node test deadlocks the outbound response until
@@ -874,6 +882,184 @@ test("both private RPC directions work across two local workers", { timeout: 180
     assert.match(sent[1] ?? "", /价格提醒/);
     assert.match(sent[1] ?? "", /报告价/);
     assert.equal(providerCalls, 1);
+    const statusResponse = await telegram.fetch("https://easypws-telegram.yanze.me/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Telegram-Bot-Api-Secret-Token": "this_is_a_local_test_secret_1234567890",
+      },
+      body: JSON.stringify({
+        update_id: 777,
+        message: {
+          message_id: 3,
+          date: 1,
+          from: { id: 123456789, is_bot: false, first_name: "Owner" },
+          chat: { id: 123456789, type: "private" },
+          text: "/status",
+        },
+      }),
+    });
+    assert.equal(statusResponse.status, 200);
+    assert.equal(providerCalls, 1);
+    assert.equal(sent.length, 3);
+    assert.match(sent[2] ?? "", /提醒/);
+    assert.match(sent[2] ?? "", /没有请求价格源/);
+
+    const secret = "this_is_a_local_test_secret_1234567890";
+    const productId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    async function postUpdate(updateId: number, payload: Record<string, unknown>): Promise<void> {
+      const response = await telegram.fetch("https://easypws-telegram.yanze.me/webhook", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "X-Telegram-Bot-Api-Secret-Token": secret,
+        },
+        body: JSON.stringify({ update_id: updateId, ...payload }),
+      });
+      assert.equal(response.status, 200);
+    }
+    function ownerMessage(updateId: number, text: string, from = 123456789): Promise<void> {
+      return postUpdate(updateId, {
+        message: {
+          message_id: updateId,
+          date: 1,
+          from: { id: from, is_bot: false, first_name: "Owner" },
+          chat: { id: from, type: "private" },
+          text,
+        },
+      });
+    }
+    function latestText(): string {
+      for (let index = sent.length - 1; index >= 0; index -= 1) {
+        try {
+          const parsed = JSON.parse(sent[index] ?? "") as { text?: string };
+          if (typeof parsed.text === "string") {
+            return parsed.text;
+          }
+        } catch {
+          continue;
+        }
+      }
+      return "";
+    }
+    function confirmationToken(): string {
+      const match = latestText().match(/确认码 ([A-Za-z0-9_-]{22})/);
+      assert.ok(match?.[1], latestText());
+      return match[1];
+    }
+    async function productRow(): Promise<{ revision: number; target_price: number | null; monitoring_status: string; current_price: number | null }> {
+      const row = await priceDb.prepare(
+        "SELECT revision, target_price, monitoring_status, current_price FROM watched_products WHERE id = ?",
+      ).bind(productId).first<{ revision: number; target_price: number | null; monitoring_status: string; current_price: number | null }>();
+      assert.ok(row);
+      return row;
+    }
+
+    await ownerMessage(801, "/add 1251527");
+    assert.match(latestText(), /已在收藏中/);
+    assert.equal(providerCalls, 1);
+    assert.equal((await productRow()).revision, 0);
+    await ownerMessage(802, "/add https://www.coles.com.au/product/1251527");
+    assert.match(latestText(), /已在收藏中/);
+    assert.equal(providerCalls, 1);
+
+    await ownerMessage(803, "/target 1251527 2.50");
+    const targetToken = confirmationToken();
+    await ownerMessage(804, `/confirm ${targetToken}`);
+    assert.match(latestText(), /目标价|已/);
+    let row = await productRow();
+    assert.equal(row.target_price, 2.5);
+    assert.equal(row.revision, 1);
+    assert.equal(providerCalls, 1);
+    await ownerMessage(805, `/confirm ${targetToken}`);
+    row = await productRow();
+    assert.equal(row.revision, 1);
+    assert.equal(row.target_price, 2.5);
+
+    await ownerMessage(806, "/pause 1251527");
+    const pauseToken = confirmationToken();
+    await ownerMessage(807, `/cancel ${pauseToken}`);
+    assert.equal((await productRow()).monitoring_status, "active");
+
+    await ownerMessage(808, "/target 1251527 2.00");
+    const callbackToken = confirmationToken();
+    await postUpdate(809, {
+      callback_query: {
+        id: "cb-confirm",
+        from: { id: 123456789, is_bot: false, first_name: "Owner" },
+        message: { message_id: 9, date: 1, chat: { id: 123456789, type: "private" } },
+        data: `c:${callbackToken}`,
+      },
+    });
+    row = await productRow();
+    assert.equal(row.target_price, 2);
+    assert.equal(row.revision, 2);
+    const sentBeforeDuplicate = sent.length;
+    await postUpdate(810, {
+      callback_query: {
+        id: "cb-duplicate",
+        from: { id: 123456789, is_bot: false, first_name: "Owner" },
+        message: { message_id: 10, date: 1, chat: { id: 123456789, type: "private" } },
+        data: `c:${callbackToken}`,
+      },
+    });
+    assert.equal((await productRow()).revision, 2);
+    assert.ok(sent.length > sentBeforeDuplicate);
+
+    const beforeStranger = sent.length;
+    await ownerMessage(811, "/remove 1251527", 999);
+    assert.equal(sent.length, beforeStranger);
+    assert.equal((await productRow()).revision, 2);
+    const beforeMalformed = sent.length;
+    await postUpdate(812, {
+      callback_query: {
+        id: "cb-malformed",
+        from: { id: 123456789, is_bot: false, first_name: "Owner" },
+        message: { message_id: 11, date: 0, chat: { id: 123456789, type: "private" } },
+        data: `c:${callbackToken}`,
+      },
+    });
+    assert.equal(sent.length, beforeMalformed);
+    assert.equal((await productRow()).revision, 2);
+
+    await ownerMessage(813, "/refresh 1251527");
+    const refreshToken = confirmationToken();
+    const deliveriesBefore = await telegramDb.prepare("SELECT COUNT(*) AS n FROM telegram_alert_deliveries").first<{ n: number }>();
+    await postUpdate(814, {
+      callback_query: {
+        id: "cb-refresh",
+        from: { id: 123456789, is_bot: false, first_name: "Owner" },
+        message: { message_id: 12, date: 1, chat: { id: 123456789, type: "private" } },
+        data: `c:${refreshToken}`,
+      },
+    });
+    assert.equal(providerCalls, 2);
+    assert.match(latestText(), /已刷新|检索时间/);
+    const deliveriesAfter = await telegramDb.prepare("SELECT COUNT(*) AS n FROM telegram_alert_deliveries").first<{ n: number }>();
+    assert.equal(deliveriesAfter?.n, deliveriesBefore?.n);
+
+    const quotaDay = (await priceDb.prepare(
+      "SELECT sydney_day FROM telegram_query_reservations LIMIT 1",
+    ).first<{ sydney_day: string }>())?.sydney_day;
+    assert.equal(typeof quotaDay, "string");
+    for (let index = 0; index < 2; index += 1) {
+      await priceDb.prepare(
+        "INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at) VALUES (?, ?, 'search', ?)",
+      ).bind(`rpc-filler-${index}`, quotaDay, at).run();
+    }
+    assert.equal(await priceDb.prepare(
+      "SELECT COUNT(*) AS n FROM telegram_query_reservations WHERE sydney_day = ?",
+    ).bind(quotaDay).first<{ n: number }>().then((count) => count?.n), 4);
+    await ownerMessage(815, "/refresh 1251527");
+    const racedToken = confirmationToken();
+    const callsBeforeRace = providerCalls;
+    await Promise.all([
+      ownerMessage(816, `/confirm ${racedToken}`),
+      ownerMessage(817, "/price 1251527"),
+    ]);
+    assert.equal(providerCalls, callsBeforeRace + 1);
+    const texts = sent.slice(sentBeforeDuplicate).join("\n");
+    assert.match(texts, /今日 Telegram 未缓存请求已用完/);
   } finally {
     globalThis.fetch = original;
     await server.close().catch(() => undefined);

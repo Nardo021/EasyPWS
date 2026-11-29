@@ -2,6 +2,7 @@ import type { MappedOmkarProduct } from "@easypws/adapters/omkar";
 import { COLES_MARRICKVILLE_STORE_ID } from "@easypws/adapters/omkar";
 import { STORE_NAME, type Env } from "./catalogue.js";
 import { commitWatchedPrice } from "./commit.js";
+import { closeManagementFence, openManagementFence, type ManagementFence } from "./fence.js";
 import { alertText, sydneyDay } from "./monitor.js";
 
 export interface WatchItem {
@@ -411,6 +412,246 @@ export async function setTarget(env: Env, id: string, targetPrice: number): Prom
     .bind(targetPrice, id)
     .run();
   return (result.meta.changes ?? 0) > 0;
+}
+
+export type GuardedWrite = "updated" | "unchanged" | "conflict" | "ambiguous" | "fenced";
+
+function changed(result: { meta?: { changes?: number } } | undefined): number | null {
+  const changes = result?.meta?.changes;
+  return typeof changes === "number" ? changes : null;
+}
+
+export async function setStatusAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  status: "active" | "paused",
+  fence?: ManagementFence,
+): Promise<GuardedWrite> {
+  const at = new Date().toISOString();
+  const marker = fence ? crypto.randomUUID() : null;
+  const statements = [
+    env.DB.prepare(
+      `UPDATE watched_products
+       SET monitoring_status = ?, revision = revision + 1
+       WHERE id = ? AND revision = ? AND monitoring_status != ?${marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : ""}`,
+    ).bind(status, id, expectedRevision, status, ...(marker ? [marker] : [])),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE changes() = 1 AND ? = 'paused' AND status = 'queued' AND transition_id IN (
+         SELECT id FROM price_transitions WHERE product_id = ?
+       )`,
+    ).bind(at, status, id),
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
+  if (writes === 1) {
+    return "updated";
+  }
+  if (writes !== 0) {
+    return "ambiguous";
+  }
+  const row = await env.DB.prepare(
+    "SELECT monitoring_status, revision FROM watched_products WHERE id = ?",
+  ).bind(id).first<{ monitoring_status: string; revision: number }>();
+  if (row && row.revision === expectedRevision && row.monitoring_status === status) {
+    return "unchanged";
+  }
+  return "conflict";
+}
+
+export async function setTargetAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  targetPrice: number | null,
+  fence?: ManagementFence,
+): Promise<GuardedWrite> {
+  const marker = fence ? crypto.randomUUID() : null;
+  const statements = [
+    env.DB.prepare(
+      `UPDATE watched_products
+       SET target_price = ?, revision = revision + 1
+       WHERE id = ? AND revision = ?
+         AND target_price IS NOT ?${marker ? " AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)" : ""}`,
+    ).bind(targetPrice, id, expectedRevision, targetPrice, ...(marker ? [marker] : [])),
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
+  if (writes === 1) {
+    return "updated";
+  }
+  if (writes !== 0) {
+    return "ambiguous";
+  }
+  const row = await env.DB.prepare(
+    "SELECT target_price, revision FROM watched_products WHERE id = ?",
+  ).bind(id).first<{ target_price: number | null; revision: number }>();
+  if (row && row.revision === expectedRevision && sameTarget(row.target_price, targetPrice)) {
+    return "unchanged";
+  }
+  return "conflict";
+}
+
+function sameTarget(stored: number | null, next: number | null): boolean {
+  if (stored === null || next === null) {
+    return stored === next;
+  }
+  return stored === next;
+}
+
+export function watchedRemovalStatements(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  token: string,
+  at: string,
+  fence?: ManagementFence,
+): D1PreparedStatement[] {
+  const marker = fence ? crypto.randomUUID() : null;
+  const deletion = marker
+    ? env.DB.prepare(
+      "DELETE FROM watched_products WHERE id = ? AND revision = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)",
+    ).bind(id, expectedRevision, marker)
+    : env.DB.prepare("DELETE FROM watched_products WHERE id = ? AND revision = ?").bind(id, expectedRevision);
+  const statements = [
+    deletion,
+    env.DB.prepare("INSERT INTO commit_tokens (token) SELECT ? WHERE changes() = 1").bind(token),
+    env.DB.prepare(
+      `UPDATE notification_outbox
+       SET status = 'suppressed', updated_at = ?
+       WHERE status = 'queued'
+         AND transition_id IN (SELECT id FROM price_transitions WHERE product_id = ?)
+         AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(at, id, token),
+    env.DB.prepare(
+      `DELETE FROM price_observations
+       WHERE product_id = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(id, token),
+    env.DB.prepare(
+      `DELETE FROM alert_events
+       WHERE product_id = ? AND EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)`,
+    ).bind(id, token),
+    env.DB.prepare("DELETE FROM commit_tokens WHERE token = ?").bind(token),
+  ];
+  if (fence && marker) {
+    return [openManagementFence(env, fence, marker), ...statements, closeManagementFence(env, marker)];
+  }
+  return statements;
+}
+
+export async function removeItemAtRevision(
+  env: Env,
+  id: string,
+  expectedRevision: number,
+  fence?: ManagementFence,
+): Promise<"removed" | "conflict" | "ambiguous" | "fenced"> {
+  const at = new Date().toISOString();
+  const token = crypto.randomUUID();
+  let results: D1Result[];
+  try {
+    results = await env.DB.batch(watchedRemovalStatements(env, id, expectedRevision, token, at, fence));
+  } catch {
+    return "ambiguous";
+  }
+  if (fence && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[fence ? 1 : 0]);
+  if (writes === 1) {
+    return "removed";
+  }
+  if (writes === 0) {
+    return "conflict";
+  }
+  return "ambiguous";
+}
+
+export async function insertWatchedOnly(
+  env: Env,
+  product: MappedOmkarProduct,
+  copy: { sourceLabel: string; priceNote: string },
+  at: string,
+  fence?: ManagementFence,
+): Promise<"committed" | "conflict" | "ambiguous" | "fenced"> {
+  const id = crypto.randomUUID();
+  const price = usablePrice(product);
+  if (price === null) {
+    return "conflict";
+  }
+  const marker = fence ? crypto.randomUUID() : null;
+  const values = [
+    id,
+    product.retailerProductId,
+    COLES_MARRICKVILLE_STORE_ID,
+    product.name,
+    product.brand,
+    product.size,
+    product.productUrl,
+    product.imageUrl,
+    price,
+    product.regularPrice,
+    product.promotionType,
+    product.promotionKind,
+    product.inStock ? 1 : 0,
+    product.availabilityKnown ? 1 : 0,
+    copy.sourceLabel,
+    copy.priceNote,
+    product.sourceTimestamp,
+    at,
+    at,
+  ];
+  const insertSql = `INSERT INTO watched_products (
+        id, retailer_product_id, store_id, name, brand, size, product_url, image_url,
+        current_price, regular_price, promotion_type, promotion_kind, in_stock, availability_known,
+        source_label, price_note, source_timestamp, retrieved_at, target_price, monitoring_status,
+        notification_eligible, created_at, revision
+      ) ${marker
+        ? `SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0
+           WHERE EXISTS (SELECT 1 FROM commit_tokens WHERE token = ?)
+           ON CONFLICT(retailer_product_id, store_id) DO NOTHING`
+        : `VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'active', 0, ?, 0)
+           ON CONFLICT(retailer_product_id, store_id) DO NOTHING`}`;
+  const statements = [
+    env.DB.prepare(insertSql).bind(...values, ...(marker ? [marker] : [])),
+    env.DB.prepare(
+      `INSERT INTO price_observations (product_id, observed_at, price, regular_price, promotion_type)
+       SELECT ?, ?, ?, ?, ?
+       WHERE changes() = 1
+         AND EXISTS (SELECT 1 FROM watched_products WHERE id = ?)`,
+    ).bind(id, at, price, product.regularPrice, product.promotionType, id),
+  ];
+  if (fence && marker) {
+    statements.unshift(openManagementFence(env, fence, marker));
+    statements.push(closeManagementFence(env, marker));
+  }
+  const results = await env.DB.batch(statements);
+  if (marker && changed(results[0]) !== 1) {
+    return "fenced";
+  }
+  const writes = changed(results[marker ? 1 : 0]);
+  if (writes === 1) {
+    return "committed";
+  }
+  if (writes === 0) {
+    return "conflict";
+  }
+  return "ambiguous";
 }
 
 export async function history(env: Env, id: string): Promise<{ observedAt: string; price: number; regularPrice?: number; promotionType: string }[]> {

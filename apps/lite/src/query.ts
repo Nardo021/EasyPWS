@@ -16,6 +16,7 @@ import {
   STORE_NAME,
   type Env,
 } from "./catalogue.js";
+import { DB_NOW_SQL, managementFenceOpen, type ManagementFence } from "./fence.js";
 import { sydneyDay } from "./monitor.js";
 
 export const TELEGRAM_QUERY_BUDGET = 5;
@@ -44,6 +45,7 @@ export interface PriceQueryReply {
 type LiveOperation = "search" | "price";
 type StoredOperation = "watchlist" | "history" | "deals";
 type QueryOperation = LiveOperation | StoredOperation;
+export type CountedTelegramOperation = LiveOperation | "add" | "refresh";
 
 interface QueryInput {
   operation: QueryOperation;
@@ -185,19 +187,41 @@ async function digest(value: string): Promise<string> {
   return [...new Uint8Array(bytes)].map((part) => part.toString(16).padStart(2, "0")).join("");
 }
 
-async function claimIdentity(
+export async function claimTelegramIdentity(
   env: Env,
   requestKey: string,
-  operation: LiveOperation,
+  operation: CountedTelegramOperation,
   argumentDigest: string,
   now: Date,
-): Promise<"claimed" | "replay" | "mismatch" | "ambiguous"> {
+  admission?: ManagementFence,
+): Promise<"claimed" | "replay" | "mismatch" | "ambiguous" | "fenced"> {
   const at = now.toISOString();
-  const inserted = await env.DB.prepare(
-    `INSERT INTO telegram_query_identities (request_key, argument_digest, operation, created_at)
-     SELECT ?, ?, ?, ?
-     WHERE NOT EXISTS (SELECT 1 FROM telegram_query_identities WHERE request_key = ?)`,
-  ).bind(requestKey, argumentDigest, operation, at, requestKey).run();
+  const inserted = admission
+    ? await env.DB.prepare(
+      `INSERT INTO telegram_query_identities (request_key, argument_digest, operation, created_at)
+       SELECT ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM telegram_query_identities WHERE request_key = ?)
+         AND EXISTS (
+           SELECT 1 FROM telegram_management_intents
+           WHERE token_digest = ?
+             AND operation = ?
+             AND status = 'claimed'
+             AND execution_deadline > ${DB_NOW_SQL}
+         )`,
+    ).bind(
+      requestKey,
+      argumentDigest,
+      operation,
+      at,
+      requestKey,
+      admission.tokenDigest,
+      admission.operation,
+    ).run()
+    : await env.DB.prepare(
+      `INSERT INTO telegram_query_identities (request_key, argument_digest, operation, created_at)
+       SELECT ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM telegram_query_identities WHERE request_key = ?)`,
+    ).bind(requestKey, argumentDigest, operation, at, requestKey).run();
   const changes = inserted.meta?.changes;
   if (changes !== 0 && changes !== 1) {
     return "ambiguous";
@@ -209,7 +233,10 @@ async function claimIdentity(
     "SELECT argument_digest, operation FROM telegram_query_identities WHERE request_key = ?",
   ).bind(requestKey).first<{ argument_digest: string; operation: string }>();
   if (!existing) {
-    return "ambiguous";
+    if (!admission) {
+      return "ambiguous";
+    }
+    return (await managementFenceOpen(env, admission)) ? "ambiguous" : "fenced";
   }
   if (existing.argument_digest === argumentDigest && existing.operation === operation) {
     return "replay";
@@ -217,23 +244,48 @@ async function claimIdentity(
   return "mismatch";
 }
 
-async function reserve(
+export async function reserveTelegramAttempt(
   env: Env,
   requestKey: string,
-  operation: LiveOperation,
+  operation: CountedTelegramOperation,
   now: Date,
-): Promise<"reserved" | "replay" | "quota" | "ambiguous"> {
+  admission?: ManagementFence,
+): Promise<"reserved" | "replay" | "quota" | "ambiguous" | "fenced"> {
   if (!/^[0-9a-f]{64}$/.test(requestKey)) {
     return "ambiguous";
   }
   const day = sydneyDay(now);
   const at = now.toISOString();
-  const inserted = await env.DB.prepare(
-    `INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at)
-     SELECT ?, ?, ?, ?
-     WHERE NOT EXISTS (SELECT 1 FROM telegram_query_reservations WHERE request_key = ?)
-       AND (SELECT COUNT(*) FROM telegram_query_reservations WHERE sydney_day = ?) < ?`,
-  ).bind(requestKey, day, operation, at, requestKey, day, TELEGRAM_QUERY_BUDGET).run();
+  const inserted = admission
+    ? await env.DB.prepare(
+      `INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at)
+       SELECT ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM telegram_query_reservations WHERE request_key = ?)
+         AND (SELECT COUNT(*) FROM telegram_query_reservations WHERE sydney_day = ?) < ?
+         AND EXISTS (
+           SELECT 1 FROM telegram_management_intents
+           WHERE token_digest = ?
+             AND operation = ?
+             AND status = 'claimed'
+             AND execution_deadline > ${DB_NOW_SQL}
+         )`,
+    ).bind(
+      requestKey,
+      day,
+      operation,
+      at,
+      requestKey,
+      day,
+      TELEGRAM_QUERY_BUDGET,
+      admission.tokenDigest,
+      admission.operation,
+    ).run()
+    : await env.DB.prepare(
+      `INSERT INTO telegram_query_reservations (request_key, sydney_day, operation, created_at)
+       SELECT ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM telegram_query_reservations WHERE request_key = ?)
+         AND (SELECT COUNT(*) FROM telegram_query_reservations WHERE sydney_day = ?) < ?`,
+    ).bind(requestKey, day, operation, at, requestKey, day, TELEGRAM_QUERY_BUDGET).run();
   const changes = inserted.meta?.changes;
   if (changes !== 0 && changes !== 1) {
     return "ambiguous";
@@ -244,7 +296,13 @@ async function reserve(
   const existing = await env.DB.prepare(
     "SELECT request_key FROM telegram_query_reservations WHERE request_key = ?",
   ).bind(requestKey).first<{ request_key: string }>();
-  return existing ? "replay" : "quota";
+  if (existing) {
+    return "replay";
+  }
+  if (!admission) {
+    return "quota";
+  }
+  return (await managementFenceOpen(env, admission)) ? "quota" : "fenced";
 }
 
 /**
@@ -500,9 +558,9 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
     return reply("rejected", "已拒绝示例价格。没有把示例数据当作当前 Coles 价格，也没有把它写入缓存。");
   }
   const argumentDigest = await digest(`${operation}|${argument}`);
-  let claim: "claimed" | "replay" | "mismatch" | "ambiguous";
+  let claim: "claimed" | "replay" | "mismatch" | "ambiguous" | "fenced";
   try {
-    claim = await claimIdentity(env, input.requestKey, operation, argumentDigest, now);
+    claim = await claimTelegramIdentity(env, input.requestKey, operation, argumentDigest, now);
   } catch {
     return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
@@ -512,7 +570,7 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   if (claim === "mismatch") {
     return reply("rejected", "这条查询身份和参数不一致，已拒绝。没有请求价格源。");
   }
-  if (claim === "ambiguous") {
+  if (claim === "ambiguous" || claim === "fenced") {
     return reply("provider_error", "查询身份没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
   if (claim !== "claimed") {
@@ -525,9 +583,9 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   if (cached && cached !== "expired" && cached !== "invalid") {
     return reply("ok", formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString()));
   }
-  let gate: "reserved" | "replay" | "quota" | "ambiguous";
+  let gate: "reserved" | "replay" | "quota" | "ambiguous" | "fenced";
   try {
-    gate = await reserve(env, input.requestKey, operation, now);
+    gate = await reserveTelegramAttempt(env, input.requestKey, operation, now);
   } catch {
     return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
   }
@@ -538,10 +596,14 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
     if (cached === "expired") {
       return reply("stale", "缓存已过期，今日未缓存查询额度已用完。没有把旧价格当作当前价格。");
     }
-    return reply("quota", "今日 Telegram 未缓存查询已用完 5 次。这次没有请求价格源。这不是全局供应商额度上限。");
+    return reply("quota", "今日 Telegram 未缓存请求已用完 5 次。搜索、价格、确认后的加入和刷新共用这次数。这次没有请求价格源。这不是全局供应商额度上限。");
   }
-  if (gate === "ambiguous") {
+  if (gate === "ambiguous" || gate === "fenced") {
     return reply("provider_error", "查询额度没有确认，已停止。没有请求价格源，也没有自动重试。");
+  }
+  if (gate !== "reserved") {
+    const unreachable: never = gate;
+    return unreachable;
   }
   try {
     const items: CachedItem[] = [];

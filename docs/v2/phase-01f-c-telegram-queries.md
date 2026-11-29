@@ -1,9 +1,9 @@
 # EasyPWS V2 — Phase 1F-C owner-only Telegram read-only queries
 
-**Status:** LOCAL_SOURCE / NOT_DEPLOYED  
-**Date:** 2026-11-28 (Australia/Sydney)  
-**Baseline main:** `7e0b15e9006111a01ad5d370fedf2c413100816d`  
-**Branch:** `easypws-v2/phase-01f-c-telegram-queries`
+**Status:** PHASE_1F_C_PRODUCTION_ACCEPTED / OWNER_SMOKE_PASS  
+**Development record:** 2026-11-28 (Australia/Sydney), baseline main `7e0b15e9006111a01ad5d370fedf2c413100816d`, branch `easypws-v2/phase-01f-c-telegram-queries`  
+**Production source:** `2c9e9832010f4e5195dc64bb424c09333ca71811`  
+**Owner smoke:** 2026-11-29 01:52 Australia/Sydney
 
 ## What this phase does
 
@@ -31,9 +31,15 @@ This allowance is not a global provider quota. The automatic monitor still recor
 
 `/watchlist`, `/history`, and `/deals` read the price database and do not call the provider or write business rows. History is only for a SKU already watched at store 4166. Deals are rows whose stored current price and regular price are both present and whose current price is lower. That is a recorded discount, not an official Coles special.
 
+## Production acceptance
+
+Accepted 2026-11-29 as `PHASE_1F_C_PRODUCTION_ACCEPTED / OWNER_SMOKE_PASS`. Production source is `2c9e9832010f4e5195dc64bb424c09333ca71811`, the squash merge of reviewed PR #13. Main CI [46151403707](https://github.com/Nardo021/EasyPWS/actions/runs/46151403707) passed all four Ubuntu and Windows jobs. Price Worker `f3fc11bd-9b69-4635-aa86-6ee68ae8ea70` and Telegram Worker `c598f766-2d26-4624-a8c7-fe3273741654` each receive 100% of traffic. Price D1 has migrations 0001–0005. Telegram D1 has migrations 0001–0003.
+
+The owner reported seven successful replies at 2026-11-29 01:52 Australia/Sydney: help, watchlist, history, deals, search, a repeated search, and price. That list is the owner's report of message contents. The price database does not store the private message text. The independently verified ledger deltas at that smoke were: provider calls 11→13, with one search and one details call, both HTTP 200; query identities 0→3; reservations 0→2; cache rows 0→2; Telegram sent receipts 7→14. The cached repeat consumed zero additional provider attempts. The watched product, six observations, its revision, the monitoring attempts and the alert records were preserved. These numbers are dated acceptance evidence, not a live counter to quote later as the current database size.
+
 ## What this phase does not do
 
-Production is unchanged. This branch does not deploy either Worker, apply migration `0005_telegram_queries.sql` to production D1, change Access, DNS, Cron, or secrets, enable or disable alert consent, call Omkar, or send a Telegram message. Phase 1F-D is not included. Issue #10 stays open.
+The development branch did not itself deploy, migrate production, change Access, DNS, Cron, or secrets, or send the owner smoke. Those production steps were a later authorized release. This acceptance does not close Issue #10 and does not include Phase 1F-D.
 
 Phase 0 and the provider gate remain PARTIAL. A natural Phase 1F-B price-alert delivery remains unverified. The preference read `enabled=1`, `epoch=6` at 2026-11-28T10:26:13.120Z stays unreconciled.
 

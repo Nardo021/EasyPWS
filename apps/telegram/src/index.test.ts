@@ -326,6 +326,197 @@ test("price delivery is not a public fetch route", async () => {
   }
 });
 
+test("management previews and malformed callbacks do not commit", async () => {
+  const calls: Array<{ method: string; input: unknown }> = [];
+  const bound = env(new FakeDb());
+  const reply = { status: "preview", text: "将加入收藏。确认前不会请求价格源。", token: "abcdefghijklmnopqrstuv", buttons: [
+    { text: "确认", data: "c:abcdefghijklmnopqrstuv" },
+    { text: "取消", data: "x:abcdefghijklmnopqrstuv" },
+  ] };
+  bound.PRICE_QUERY = {
+    query: async (input) => {
+      calls.push({ method: "query", input });
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async (input) => {
+      calls.push({ method: "prepare", input });
+      return reply;
+    },
+    confirm: async (input) => {
+      calls.push({ method: "confirm", input });
+      return { status: "ok", text: "已确认。没有再次请求价格源。" };
+    },
+    cancel: async (input) => {
+      calls.push({ method: "cancel", input });
+      return { status: "cancelled", text: "已取消。没有请求价格源。" };
+    },
+    status: async (input) => {
+      calls.push({ method: "status", input });
+      return { status: "ok", text: "提醒：已关闭。没有请求价格源。" };
+    },
+  };
+  const messages: string[] = [];
+  const acks: string[] = [];
+  await handleTelegramWebhook(request(update("/refresh", { id: 900 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/status extra", { id: 901 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/status", { id: 902 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request(update("/confirm not-a-token", { id: 903 })), bound, async ({ text }) => {
+    messages.push(text);
+  });
+  await handleTelegramWebhook(request({
+    update_id: 904,
+    callback_query: {
+      id: "cb-bad",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 4, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "drop",
+    },
+  }), bound, async ({ text }) => { messages.push(text); }, async (callbackId) => { acks.push(callbackId); });
+  await handleTelegramWebhook(request({
+    update_id: 905,
+    callback_query: {
+      id: "cb-add",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 5, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "a:1251527",
+    },
+  }), bound, async ({ text }) => { messages.push(text); }, async () => { throw new Error("ack failed"); });
+  assert.deepEqual(calls.map((call) => call.method), ["status"]);
+  assert.equal(calls.some((call) => call.method === "query" || call.method === "confirm" || call.method === "prepare"), false);
+  assert.match(messages[0] ?? "", /没有请求价格源/);
+  assert.match(messages[4] ?? "", /按钮无法使用/);
+  assert.match(messages[5] ?? "", /加入按钮已停用/);
+  assert.deepEqual(acks, ["cb-bad"]);
+});
+
+test("malformed management text and inaccessible callbacks do not call RPC", async () => {
+  const calls: string[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => {
+      calls.push("query");
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async () => {
+      calls.push("prepare");
+      return { status: "preview", text: "不应出现" };
+    },
+    confirm: async () => {
+      calls.push("confirm");
+      return { status: "ok", text: "不应出现" };
+    },
+  };
+  const messages: string[] = [];
+  const send = async ({ text }: { text: string }) => { messages.push(text); };
+  await handleTelegramWebhook(request(update("/pause abc", { id: 910 })), bound, send);
+  await handleTelegramWebhook(request(update("/target 1251527 soon", { id: 911 })), bound, send);
+  await handleTelegramWebhook(request(update("/remove https://www.coles.com.au/product/1251527", { id: 912 })), bound, send);
+  await handleTelegramWebhook(request(update("/add https://www.coles.com.au/product/1251527", { id: 913 })), bound, send);
+  await handleTelegramWebhook(request({
+    update_id: 914,
+    callback_query: {
+      id: "cb-old",
+      from: { id: Number(OWNER_ID), is_bot: false, first_name: "Owner" },
+      message: { message_id: 9, date: 0, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "c:abcdefghijklmnopqrstuv",
+    },
+  }), bound, send);
+  assert.deepEqual(calls, ["prepare"]);
+  assert.match(messages[0] ?? "", /数字 SKU/);
+  assert.match(messages[1] ?? "", /target/);
+  assert.match(messages[2] ?? "", /数字 SKU/);
+  assert.equal(messages.length, 4);
+});
+
+test("Coles management URLs reject credentials, ports, schemes and query strings", async () => {
+  const calls: string[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => {
+      calls.push("query");
+      return { status: "ok", text: "不应出现" };
+    },
+    prepare: async () => {
+      calls.push("prepare");
+      return { status: "preview", text: "不应出现", token: "abcdefghijklmnopqrstuv" };
+    },
+  };
+  const messages: string[] = [];
+  const send = async ({ text }: { text: string }) => { messages.push(text); };
+  const rejected = [
+    "http://www.coles.com.au/product/1251527",
+    "https://user:pass@www.coles.com.au/product/1251527",
+    "https://www.coles.com.au:8443/product/1251527",
+    "https://evil.coles.com.au/product/1251527",
+    "https://www.coles.com.au/product/1251527?store=584",
+    "https://www.coles.com.au/product/1251527#frag",
+    "javascript:alert(1)",
+    "https://www.coles.com.au/product/0123",
+  ];
+  for (const [index, argument] of rejected.entries()) {
+    await handleTelegramWebhook(request(update(`/add ${argument}`, { id: 980 + index })), bound, send);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal(messages.length, rejected.length);
+  assert.match(messages[0] ?? "", /Coles 商品链接/);
+  await handleTelegramWebhook(request(update("/add https://coles.com.au/product/8150288", { id: 990 })), bound, send);
+  await handleTelegramWebhook(request(update("/add https://www.coles.com.au/product/v-energy-1251527/", { id: 991 })), bound, send);
+  assert.deepEqual(calls, ["prepare", "prepare"]);
+});
+
+test("text confirm works without an inline callback", async () => {
+  const calls: unknown[] = [];
+  const bound = env(new FakeDb());
+  bound.PRICE_QUERY = {
+    query: async () => ({ status: "ok", text: "nope" }),
+    confirm: async (input) => {
+      calls.push(input);
+      return { status: "ok", text: "已按确认码执行。没有请求价格源。" };
+    },
+  };
+  const messages: string[] = [];
+  const response = await handleTelegramWebhook(
+    request(update("/confirm abcdefghijklmnopqrstuv", { id: 910 })),
+    bound,
+    async ({ text }) => { messages.push(text); },
+  );
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [{ token: "abcdefghijklmnopqrstuv" }]);
+  assert.match(messages[0] ?? "", /已按确认码执行/);
+});
+
+test("a stranger callback is ignored before any management call", async () => {
+  const bound = env(new FakeDb());
+  let called = false;
+  bound.PRICE_QUERY = {
+    query: async () => ({ status: "ok", text: "nope" }),
+    confirm: async () => {
+      called = true;
+      return { status: "ok", text: "nope" };
+    },
+  };
+  let sent = false;
+  const response = await handleTelegramWebhook(request({
+    update_id: 911,
+    callback_query: {
+      id: "cb-stranger",
+      from: { id: 999, is_bot: false, first_name: "Other" },
+      message: { message_id: 6, date: 1, chat: { id: Number(OWNER_ID), type: "private" } },
+      data: "c:abcdefghijklmnopqrstuv",
+    },
+  }), bound, async () => { sent = true; });
+  assert.equal(response.status, 200);
+  assert.equal(sent, false);
+  assert.equal(called, false);
+  assert.equal((bound.DB as unknown as FakeDb).receipts.size, 0);
+});
+
 test("only POST /webhook is supported, unknown paths expose no owner details", async () => {
   const get = new Request("https://bot.example.test/health");
   const response = await handleTelegramWebhook(get, env(), async () => {
