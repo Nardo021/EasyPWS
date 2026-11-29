@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { confirmationLabel, displayName, listing, productCard, productLink } from "./present.js";
+import {
+  balancedHtml,
+  compactStamp,
+  confirmationLabel,
+  displayName,
+  fitListing,
+  listing,
+  productCard,
+  productCardPair,
+  productLink,
+  titledName,
+} from "./present.js";
 
 const WHEN = "2026-11-28T22:00:00.000Z";
 
@@ -59,4 +70,52 @@ test("confirmation labels name the operation and keep removal destructive", () =
   assert.equal(confirmationLabel("refresh"), "确认刷新");
   assert.equal(confirmationLabel("alerts", { enabled: true }), "开启提醒");
   assert.equal(confirmationLabel("alerts", { enabled: false }), "关闭提醒");
+});
+
+test("older history keeps the year and brand or size is not repeated", () => {
+  assert.match(compactStamp("2024-01-01T00:00:00.000Z", new Date("2026-11-30T00:00:00.000Z")), /2024年1月1日 11:00/);
+  assert.equal(compactStamp(WHEN, new Date("2026-11-30T00:00:00.000Z")).includes("2026"), false);
+  assert.equal(titledName("Test Milk", "Coles", "3L"), "Coles Test Milk 3L");
+  assert.equal(titledName("Coles Test Milk 3L", "Coles", "3L"), "Coles Test Milk 3L");
+});
+
+test("eight stored cards and five live cards stay inside 3500 complete cards", () => {
+  const card = (sku: string) => productCardPair({
+    name: "&".repeat(120) + "<b>",
+    sku,
+    price: 1,
+    regular: 2,
+    when: WHEN,
+    whenLabel: "已记录报价",
+  });
+  const stored = fitListing(
+    (shown) => `收藏 · ${shown} 件`,
+    "不是 Coles 官方核验价。",
+    Array.from({ length: 8 }, (_, index) => card(String(100001 + index))),
+  );
+  const live = fitListing(
+    (shown) => `搜索 · ${shown} 件`,
+    "11月29日 09:00 取回 · 刚刚取回\n不是 Coles 官方核验价。",
+    Array.from({ length: 5 }, (_, index) => card(String(200001 + index))),
+  );
+  for (const message of [stored, live]) {
+    assert.ok(message.omitted > 0);
+    assert.ok(message.shown > 0);
+    assert.ok(message.text.length <= 3500);
+    assert.ok(message.html.length <= 3500);
+    assert.equal(message.text.length <= 3500 && message.html.length <= 3500, true);
+    assert.equal(balancedHtml(message.html), true);
+    assert.match(message.text, new RegExp(`还有 ${message.omitted} 件未显示`));
+    assert.match(message.html, new RegExp(`还有 ${message.omitted} 件未显示`));
+    assert.equal(message.text.includes("<"), false);
+    assert.equal(message.html.includes("<b>注入"), false);
+    assert.match(message.html, /&amp;/);
+    assert.equal(message.html.includes("&amp;amp;"), false);
+    assert.equal((message.html.match(/<b>/g) ?? []).length, message.shown + 1);
+    assert.equal((message.html.match(/<\/b>/g) ?? []).length, message.shown + 1);
+  }
+  assert.equal(balancedHtml("<b>未闭合"), false);
+  assert.equal(balancedHtml("<b><b>嵌套</b></b>"), false);
+  assert.equal(balancedHtml("A & B"), false);
+  assert.equal(balancedHtml("<script>alert(1)</script>"), false);
 });

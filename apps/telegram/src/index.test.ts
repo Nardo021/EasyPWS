@@ -517,17 +517,18 @@ test("a stranger callback is ignored before any management call", async () => {
   assert.equal((bound.DB as unknown as FakeDb).receipts.size, 0);
 });
 
-test("provider markup in a query result is not forwarded", async () => {
+test("legacy unescaped query text is sent as plain text, never as HTML", async () => {
   const bound = env(new FakeDb());
+  const legacy = "Milk & Oat <b>raw</b>\n<script>alert(1)</script>";
   bound.PRICE_QUERY = {
-    query: async () => ({ status: "ok", text: "<b>ok</b>\n<script>alert(1)</script>" }),
+    query: async () => ({ status: "ok", text: legacy }),
   };
-  const rejected: string[] = [];
+  const sent: Array<{ text: string; markup: boolean }> = [];
   const response = await handleTelegramWebhook(request(update("/price 1251527", { id: 77 })), bound,
-    async ({ text }) => { rejected.push(text); });
+    async ({ text, markup }) => { sent.push({ text, markup }); });
   assert.equal(response.status, 200);
-  assert.match(rejected[0] ?? "", /无法使用/);
-  assert.equal((rejected[0] ?? "").includes("<script>"), false);
+  assert.equal(sent[0]?.markup, false);
+  assert.equal(sent[0]?.text, legacy);
 });
 
 test("send uses HTML, disables previews, and puts cancel before confirm", async () => {
@@ -541,11 +542,18 @@ test("send uses HTML, disables previews, and puts cancel before confirm", async 
     await sendTelegramMessage({
       chatId: OWNER_ID,
       botToken: TOKEN,
+      markup: true,
       text: "<b>删除收藏</b>\n会删除价格历史。",
       buttons: [
         { text: "取消", data: "x:abcdefghijklmnopqrstuv" },
         { text: "确认删除", data: "c:abcdefghijklmnopqrstuv" },
       ],
+    });
+    await sendTelegramMessage({
+      chatId: OWNER_ID,
+      botToken: TOKEN,
+      markup: false,
+      text: "Milk & Oat <b>raw</b>",
     });
   } finally {
     globalThis.fetch = original;
@@ -556,11 +564,54 @@ test("send uses HTML, disables previews, and puts cancel before confirm", async 
   assert.equal(body["disable_web_page_preview"], true);
   const keyboard = body["reply_markup"] as { inline_keyboard: Array<Array<{ text: string }>> };
   assert.deepEqual(keyboard.inline_keyboard[0]?.map((button) => button.text), ["取消", "确认删除"]);
+  assert.equal(bodies[1]?.["parse_mode"], undefined);
+  assert.equal(bodies[1]?.["text"], "Milk & Oat <b>raw</b>");
   await assert.rejects(() => sendTelegramMessage({
     chatId: OWNER_ID,
     botToken: TOKEN,
+    markup: true,
     text: "<script>alert(1)</script>",
   }));
+  await assert.rejects(() => sendTelegramMessage({
+    chatId: OWNER_ID,
+    botToken: TOKEN,
+    markup: true,
+    text: "<b>未闭合",
+  }));
+});
+
+test("new HTML is used only with the format discriminator, and rolled back text stays plain", async () => {
+  const bound = env(new FakeDb());
+  const html = "<b>Milk &amp; Oat</b>\n<a href=\"https://www.coles.com.au/product/1251527\">查看商品</a>";
+  bound.PRICE_QUERY = {
+    query: async () => ({
+      status: "ok",
+      text: "Milk & Oat\nhttps://www.coles.com.au/product/1251527",
+      format: "telegram-html-v1",
+      html,
+    }),
+  };
+  const sent: Array<{ text: string; markup: boolean }> = [];
+  const response = await handleTelegramWebhook(request(update("/price 1251527", { id: 78 })), bound,
+    async ({ text, markup }) => { sent.push({ text, markup }); });
+  assert.equal(response.status, 200);
+  assert.equal(sent[0]?.markup, true);
+  assert.equal(sent[0]?.text, html);
+  assert.equal(sent[0]?.text.includes("Milk & Oat"), false);
+
+  bound.PRICE_QUERY = {
+    query: async () => ({
+      status: "ok",
+      text: "Milk & Oat",
+      format: "telegram-html-v1",
+      html: "<b>未闭合",
+    }),
+  };
+  const fallback: Array<{ text: string; markup: boolean }> = [];
+  await handleTelegramWebhook(request(update("/price 1251527", { id: 79 })), bound,
+    async ({ text, markup }) => { fallback.push({ text, markup }); });
+  assert.equal(fallback[0]?.markup, false);
+  assert.equal(fallback[0]?.text, "Milk & Oat");
 });
 
 test("only POST /webhook is supported, unknown paths expose no owner details", async () => {

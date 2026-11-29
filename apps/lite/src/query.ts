@@ -15,7 +15,15 @@ import {
 } from "./catalogue.js";
 import { DB_NOW_SQL, managementFenceOpen, type ManagementFence } from "./fence.js";
 import { sydneyDay } from "./monitor.js";
-import { compactStamp, esc, listing, money, priceLines, productCard, productLink } from "./present.js";
+import {
+  balancedHtml,
+  compactStamp,
+  esc,
+  fitListing,
+  money,
+  productCardPair,
+  titledName,
+} from "./present.js";
 
 export const TELEGRAM_QUERY_BUDGET = 5;
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -35,9 +43,19 @@ export type QueryStatus =
   | "not_found"
   | "rejected";
 
+/**
+ * telegram-html-v1. `text` is always plain so an older Telegram worker shows it literally.
+ * Deploy Telegram before Price. Roll Price back before Telegram.
+ * Do not roll back the rotated webhook secret.
+ */
+export const TELEGRAM_HTML_V1 = "telegram-html-v1";
+
 export interface PriceQueryReply {
   status: QueryStatus;
+  /** Plain text. Safe for a Telegram worker that does not understand format. */
   text: string;
+  format?: typeof TELEGRAM_HTML_V1;
+  html?: string;
 }
 
 type LiveOperation = "search" | "price";
@@ -54,6 +72,8 @@ interface QueryInput {
 interface CachedItem {
   sku: string;
   name: string;
+  brand?: string;
+  size?: string;
   price: number;
   regular: number | null;
   sourceTimestamp: string | null;
@@ -75,13 +95,26 @@ const STATUSES = new Set<QueryStatus>([
   "rejected",
 ]);
 
-function reply(status: QueryStatus, text: string): PriceQueryReply {
-  return { status, text: clip(text) };
+function reply(status: QueryStatus, text: string, html?: string): PriceQueryReply {
+  const plainText = boundedPlain(text);
+  const marked = html && balancedHtml(html, MAX_TEXT) ? html : undefined;
+  return marked
+    ? { status, text: plainText, format: TELEGRAM_HTML_V1, html: marked }
+    : { status, text: plainText };
 }
 
-function clip(text: string): string {
-  const clean = plain(text, MAX_TEXT);
-  return clean.length > 0 ? clean : "查询结果无法使用。";
+function boundedPlain(text: string): string {
+  const trimmed = plain(text, text.length);
+  if (trimmed.length === 0) {
+    return "查询结果无法使用。";
+  }
+  if (trimmed.length <= MAX_TEXT) {
+    return trimmed;
+  }
+  const cut = trimmed.slice(0, MAX_TEXT);
+  const line = cut.lastIndexOf("\n");
+  const bounded = (line > 0 ? cut.slice(0, line) : "查询结果无法使用。").trim();
+  return bounded.length > 0 ? bounded : "查询结果无法使用。";
 }
 
 function plain(value: string, max: number): string {
@@ -93,10 +126,7 @@ function plain(value: string, max: number): string {
     }
   }
   const trimmed = cleaned.trim();
-  if (trimmed.length <= max) {
-    return trimmed;
-  }
-  return `${trimmed.slice(0, max)}…`;
+  return trimmed.length <= max ? trimmed : trimmed.slice(0, max).trim();
 }
 
 
@@ -367,9 +397,13 @@ function parseCached(payload: string): CachedPayload | null {
     if (typeof sourceTimestamp === "string" && sourceTimestamp.length > 40) {
       return null;
     }
+    const brand = typeof item["brand"] === "string" ? plain(item["brand"], 40) : "";
+    const size = typeof item["size"] === "string" ? plain(item["size"], 40) : "";
     items.push({
       sku: item["sku"],
       name: plain(item["name"], 80),
+      ...(brand ? { brand } : {}),
+      ...(size ? { size } : {}),
       price: item["price"],
       regular,
       sourceTimestamp,
@@ -471,26 +505,30 @@ function formatLive(
   cached: boolean,
   assessedAt: string,
   operation: LiveOperation,
-): string {
+): { text: string; html: string } {
   const shown = items.slice(0, SEARCH_LIMIT);
-  const title = operation === "search" ? `搜索 · ${shown.length} 件` : "价格";
+  const evidences = shown.map((item) => evidenceSentence(item, retrievedAt, assessedAt));
+  const shared = evidences.length > 0 && evidences.every((item) => item === evidences[0]) ? evidences[0] ?? "" : "";
   const taken = cached ? "10 分钟内缓存，不代表仍是最新价格" : "刚刚取回";
-  const cards = shown.map((item) => {
-    const link = productLink(item.sku);
-    return [
-      `<b>${esc(plain(item.name, 120))}</b>`,
-      ...priceLines(item.price, item.regular),
-      `SKU ${item.sku}`,
-      evidenceSentence(item, retrievedAt, assessedAt),
-      ...(link ? [link] : []),
-    ].join("\n");
-  });
-  return listing(title, `${compactStamp(retrievedAt)} 取回 · ${taken}\n${DISCLAIMER}`, cards);
+  const note = [`${compactStamp(retrievedAt)} 取回 · ${taken}`, DISCLAIMER, shared].filter((part) => part.length > 0).join("\n");
+  const cards = shown.map((item, index) => productCardPair({
+    name: titledName(item.name, item.brand, item.size),
+    sku: item.sku,
+    price: item.price,
+    regular: item.regular,
+    when: null,
+    whenLabel: "",
+    detail: shared ? null : evidences[index] ?? null,
+  }));
+  const title = operation === "search" ? (count: number) => `搜索 · ${count} 件` : () => "价格";
+  return fitListing(title, note, cards, MAX_TEXT);
 }
 
 function toCachedItem(product: {
   retailerProductId: string;
   name: string;
+  brand?: string | null;
+  size?: string | null;
   currentPrice: number | null;
   regularPrice: number | null;
   sourceTimestamp: string | null;
@@ -503,9 +541,13 @@ function toCachedItem(product: {
   if (!/^[1-9]\d{0,11}$/.test(product.retailerProductId)) {
     return null;
   }
+  const brand = product.brand ? plain(product.brand, 40) : "";
+  const size = product.size ? plain(product.size, 40) : "";
   return {
     sku: product.retailerProductId,
     name: plain(product.name, 80),
+    ...(brand ? { brand } : {}),
+    ...(size ? { size } : {}),
     price: product.currentPrice,
     regular: typeof product.regularPrice === "number" && Number.isFinite(product.regularPrice)
       && product.regularPrice >= 0
@@ -552,7 +594,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
   const cacheKey = await digest(`${operation}|${COLES_MARRICKVILLE_STORE_ID}|${argument}`);
   const cached = await readCache(env, cacheKey, assessedAt);
   if (cached && cached !== "expired" && cached !== "invalid") {
-    return reply("ok", formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString(), operation));
+    const rendered = formatLive(cached.items, cached.retrievedAt, true, assessedAt.toISOString(), operation);
+    return reply("ok", rendered.text, rendered.html);
   }
   let gate: "reserved" | "replay" | "quota" | "ambiguous" | "fenced";
   try {
@@ -595,7 +638,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
       }
       const payload = { retrievedAt, items };
       await writeCache(env, cacheKey, payload);
-      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt, operation));
+      const rendered = formatLive(items, retrievedAt, false, retrievedAt, operation);
+      return reply("ok", rendered.text, rendered.html);
     } else {
       const loaded = await detailsReported(env, argument);
       const retrievedAt = new Date().toISOString();
@@ -613,7 +657,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
       }
       const payload = { retrievedAt, items };
       await writeCache(env, cacheKey, payload);
-      return reply("ok", formatLive(items, retrievedAt, false, retrievedAt, operation));
+      const rendered = formatLive(items, retrievedAt, false, retrievedAt, operation);
+      return reply("ok", rendered.text, rendered.html);
     }
   } catch (error) {
     if (error instanceof HttpError) {
@@ -635,6 +680,8 @@ async function liveQuery(env: Env, input: QueryInput, now: Date, cacheAssessedAt
 interface StoredRow {
   retailer_product_id: string;
   name: string;
+  brand: string | null;
+  size: string | null;
   product_url: string;
   current_price: number | null;
   regular_price: number | null;
@@ -643,9 +690,9 @@ interface StoredRow {
   retrieved_at: string | null;
 }
 
-function storedCard(row: StoredRow, whenLabel: string): string {
-  return productCard({
-    name: row.name,
+function storedCard(row: StoredRow, whenLabel: string) {
+  return productCardPair({
+    name: titledName(row.name, row.brand, row.size),
     sku: row.retailer_product_id,
     price: typeof row.current_price === "number" ? row.current_price : null,
     regular: typeof row.regular_price === "number" ? row.regular_price : null,
@@ -656,7 +703,7 @@ function storedCard(row: StoredRow, whenLabel: string): string {
 
 async function watchlist(env: Env): Promise<PriceQueryReply> {
   const rows = await env.DB.prepare(
-    `SELECT retailer_product_id, name, product_url, current_price, regular_price,
+    `SELECT retailer_product_id, name, brand, size, product_url, current_price, regular_price,
             source_label, price_note, retrieved_at
      FROM watched_products WHERE store_id = ?
      ORDER BY created_at DESC LIMIT ?`,
@@ -664,7 +711,13 @@ async function watchlist(env: Env): Promise<PriceQueryReply> {
   if (rows.results.length === 0) {
     return reply("ok", "收藏是空的。");
   }
-  return reply("ok", listing(`收藏 · ${rows.results.length} 件`, DISCLAIMER, rows.results.map((row) => storedCard(row, "已记录报价"))));
+  const rendered = fitListing(
+    (shown) => `收藏 · ${shown} 件`,
+    DISCLAIMER,
+    rows.results.map((row) => storedCard(row, "已记录报价")),
+    MAX_TEXT,
+  );
+  return reply("ok", rendered.text, rendered.html);
 }
 
 async function history(env: Env, argument: string): Promise<PriceQueryReply> {
@@ -686,19 +739,42 @@ async function history(env: Env, argument: string): Promise<PriceQueryReply> {
   if (points.length === 0) {
     return reply("unavailable", `SKU ${argument} 没有已保存的价格记录。`);
   }
-  const lines = [
-    `<b>${esc(plain(product.name, 120))}</b>`,
+  const name = titledName(product.name);
+  const head = [
+    name,
     `SKU ${argument}`,
     `已保存的历史记录。${DISCLAIMER}`,
     "这些是已保存的观察，不是当前价格。",
-    ...points.map((point) => `记录时间 ${compactStamp(point.observed_at)} · ${money(point.price)}`),
   ];
-  return reply("ok", lines.join("\n"));
+  const htmlHead = [
+    `<b>${esc(name.length > 0 ? name : "未命名商品")}</b>`,
+    `SKU ${esc(argument)}`,
+    `已保存的历史记录。${DISCLAIMER}`,
+    "这些是已保存的观察，不是当前价格。",
+  ];
+  const lines = points.map((point) => `记录时间 ${compactStamp(point.observed_at)} · ${money(point.price)}`);
+  let kept = lines.length;
+  let text = "";
+  let html = "";
+  while (kept >= 0) {
+    const omitted = lines.length - kept;
+    const tail = omitted > 0 ? [`还有 ${omitted} 条更早的记录未显示。`] : [];
+    text = [...head, ...lines.slice(lines.length - kept), ...tail].join("\n");
+    html = [...htmlHead, ...lines.slice(lines.length - kept), ...tail].join("\n");
+    if (text.length <= MAX_TEXT && balancedHtml(html, MAX_TEXT)) {
+      break;
+    }
+    kept -= 1;
+  }
+  if (kept < 0 || text.length > MAX_TEXT || !balancedHtml(html, MAX_TEXT)) {
+    return reply("ok", "结果太长，无法完整显示。");
+  }
+  return reply("ok", text, html);
 }
 
 async function deals(env: Env): Promise<PriceQueryReply> {
   const rows = await env.DB.prepare(
-    `SELECT retailer_product_id, name, product_url, current_price, regular_price,
+    `SELECT retailer_product_id, name, brand, size, product_url, current_price, regular_price,
             source_label, price_note, retrieved_at
      FROM watched_products
      WHERE store_id = ?
@@ -710,11 +786,13 @@ async function deals(env: Env): Promise<PriceQueryReply> {
   if (rows.results.length === 0) {
     return reply("ok", "收藏里没有已记录的折扣。");
   }
-  return reply("ok", listing(
-    `🔥 收藏优惠 · ${rows.results.length} 件`,
+  const rendered = fitListing(
+    (shown) => `🔥 收藏优惠 · ${shown} 件`,
     DISCLAIMER,
     rows.results.map((row) => storedCard(row, "已记录报价")),
-  ));
+    MAX_TEXT,
+  );
+  return reply("ok", rendered.text, rendered.html);
 }
 
 export function acceptQueryReply(value: unknown): PriceQueryReply | null {
@@ -734,6 +812,14 @@ export function acceptQueryReply(value: unknown): PriceQueryReply | null {
     if (code !== 10 && (code < 32 || code === 127)) {
       return null;
     }
+  }
+  const format = value["format"];
+  const html = value["html"];
+  if (format === undefined && html === undefined) {
+    return { status: status as QueryStatus, text };
+  }
+  if (format === TELEGRAM_HTML_V1 && typeof html === "string" && balancedHtml(html, MAX_TEXT)) {
+    return { status: status as QueryStatus, text, format: TELEGRAM_HTML_V1, html };
   }
   return { status: status as QueryStatus, text };
 }

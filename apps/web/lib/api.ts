@@ -1,4 +1,4 @@
-const API_BASE = process.env["NEXT_PUBLIC_API_URL"]?.replace(/\/$/, "") ?? "";
+const API_BASE = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
 
 export function getStoredToken(): string {
   if (typeof window === "undefined") {
@@ -53,13 +53,21 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       throw new Error(text || `HTTP ${response.status}`, { cause: err });
     }
   }
-  return response.json() as Promise<T>;
+  const body = await response.text();
+  try {
+    return JSON.parse(body) as T;
+  } catch (err) {
+    throw new Error("服务没有返回结果。", { cause: err });
+  }
 }
 
 export interface WatchlistItem {
   watchlistItemId: string;
   listingId: string;
   productName: string;
+  brand?: string;
+  size?: string;
+  sku?: string;
   retailer: string;
   productUrl: string;
   currentPrice?: number;

@@ -1,4 +1,4 @@
-import { telegramHtmlSafe } from "./html.js";
+import { TELEGRAM_HTML_V1, telegramHtmlSafe, telegramPlainSafe } from "./html.js";
 
 /**
  * Owner-only Telegram webhook. Price queries go through the private PRICE_QUERY binding.
@@ -31,6 +31,8 @@ export interface SendMessageInput {
   chatId: string;
   text: string;
   botToken: string;
+  /** True only for validated telegram-html-v1. Legacy text is sent without parse_mode. */
+  markup: boolean;
   buttons?: InlineButton[];
 }
 
@@ -191,23 +193,23 @@ function localCommandReply(command: OwnerCommand): string | null {
   if (command.name === "help") {
     return [
       "<b>命令</b>",
-      "/search 关键词",
-      "/price SKU",
-      "/watchlist",
-      "/history SKU",
-      "/deals",
+      "/search 关键词 — 搜索商品",
+      "/price SKU — 看一件的价格",
+      "/watchlist — 收藏",
+      "/history SKU — 已保存的记录",
+      "/deals — 收藏里的折扣",
       "",
       "<b>管理</b>",
-      "/add 链接或 SKU",
-      "/remove SKU",
+      "/add 链接或 SKU — 加入收藏",
+      "/remove SKU — 删除，含价格历史",
       "/target SKU 金额，或 /target SKU off",
       "/pause、/resume、/refresh SKU",
       "/alerts on、/alerts off",
       "/confirm 确认码、/cancel 确认码",
-      "/status",
+      "/status — 提醒和今日次数",
       "",
-      "价格不是 Coles 官方核验价。",
-      "加入和刷新计入今日次数。已发出的提醒不能撤回。",
+      "金额为澳元。不是 Coles 官方核验价。",
+      "加入和刷新计入今日次数。",
     ].join("\n");
   }
   return null;
@@ -219,43 +221,29 @@ async function requestKey(updateId: number, operation: string): Promise<string> 
   return [...new Uint8Array(digest)].map((part) => part.toString(16).padStart(2, "0")).join("");
 }
 
-function acceptQueryText(value: unknown): string | null {
+function acceptQueryText(value: unknown): OutboundMessage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
-  const record = value as Record<string, unknown>;
-  const status = record["status"];
-  const text = record["text"];
-  if (typeof status !== "string" || !QUERY_STATUSES.has(status) || typeof text !== "string") {
-    return null;
-  }
-  if (!telegramHtmlSafe(text)) {
-    return null;
-  }
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-    if (code !== 10 && (code < 32 || code === 127)) {
-      return null;
-    }
-  }
-  return text;
+  const presented = presentedText(value as Record<string, unknown>, QUERY_STATUSES);
+  return presented ? { ...presented } : null;
 }
 
-async function queryReply(env: TelegramEnv, updateId: number, command: OwnerCommand): Promise<string> {
+async function queryReply(env: TelegramEnv, updateId: number, command: OwnerCommand): Promise<OutboundMessage> {
   if ((command.name === "watchlist" || command.name === "deals") && command.argument.length > 0) {
-    return "这个命令不需要参数。";
+    return outbound("这个命令不需要参数。");
   }
   if (command.name === "search" && (command.argument.length < 2 || command.argument.length > 80)) {
-    return "搜索词需要 2 到 80 个字。";
+    return outbound("搜索词需要 2 到 80 个字。");
   }
   if ((command.name === "price" || command.name === "history") && !/^[1-9]\d{0,11}$/.test(command.argument)) {
-    return "请发数字 SKU。";
+    return outbound("请发数字 SKU。");
   }
   if (command.argument.length > 80) {
-    return "参数过长。";
+    return outbound("参数过长。");
   }
   if (!env.PRICE_QUERY) {
-    return "查询服务未连接。";
+    return outbound("查询服务未连接。");
   }
   const payload: Record<string, unknown> = { operation: command.name };
   if (command.argument.length > 0) {
@@ -268,36 +256,51 @@ async function queryReply(env: TelegramEnv, updateId: number, command: OwnerComm
   try {
     output = await env.PRICE_QUERY.query(payload);
   } catch {
-    return "查询没有完成，没有重试。";
+    return outbound("查询没有完成，没有重试。");
   }
-  return acceptQueryText(output) ?? "查询结果无法使用。";
+  return acceptQueryText(output) ?? outbound("查询结果无法使用。");
 }
 
 interface OutboundMessage {
   text: string;
+  markup: boolean;
   buttons?: InlineButton[];
 }
 
 function outbound(text: string, buttons?: InlineButton[]): OutboundMessage {
-  return buttons && buttons.length > 0 ? { text, buttons } : { text };
+  const safe = telegramHtmlSafe(text) ? text : "这条回复无法安全发送。";
+  return buttons && buttons.length > 0 ? { text: safe, buttons, markup: true } : { text: safe, markup: true };
 }
 
-function acceptManagement(value: unknown): { text: string; buttons?: InlineButton[] } | null {
+function presentedText(record: Record<string, unknown>, statuses: Set<string>): { text: string; markup: boolean } | null {
+  const status = record["status"];
+  const text = record["text"];
+  if (typeof status !== "string" || !statuses.has(status) || typeof text !== "string" || !telegramPlainSafe(text)) {
+    return null;
+  }
+  const format = record["format"];
+  const html = record["html"];
+  if (format === undefined && html === undefined) {
+    return { text, markup: false };
+  }
+  if (format === TELEGRAM_HTML_V1 && typeof html === "string" && telegramHtmlSafe(html)) {
+    return { text: html, markup: true };
+  }
+  return { text, markup: false };
+}
+
+function acceptManagement(value: unknown): OutboundMessage | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;
   }
   const record = value as Record<string, unknown>;
-  const status = record["status"];
-  const text = record["text"];
-  if (typeof status !== "string" || !MANAGEMENT_STATUSES.has(status) || typeof text !== "string") {
-    return null;
-  }
-  if (!telegramHtmlSafe(text) || !plainText(text)) {
+  const presented = presentedText(record, MANAGEMENT_STATUSES);
+  if (!presented) {
     return null;
   }
   const rawButtons = record["buttons"];
   if (rawButtons === undefined) {
-    return { text };
+    return presented;
   }
   if (!Array.isArray(rawButtons) || rawButtons.length > 8) {
     return null;
@@ -320,17 +323,7 @@ function acceptManagement(value: unknown): { text: string; buttons?: InlineButto
     }
     buttons.push({ text: label, data });
   }
-  return { text, buttons };
-}
-
-function plainText(text: string): boolean {
-  for (const char of text) {
-    const code = char.charCodeAt(0);
-    if (code !== 10 && (code < 32 || code === 127)) {
-      return false;
-    }
-  }
-  return true;
+  return { ...presented, buttons };
 }
 
 function numericSku(value: string): boolean {
@@ -412,7 +405,7 @@ async function callManagement(
     return outbound("操作没有完成，没有重试。请先核对收藏，不要重复确认。");
   }
   const accepted = acceptManagement(output);
-  return accepted ? outbound(accepted.text, accepted.buttons) : outbound("管理结果无法使用。");
+  return accepted ?? outbound("管理结果无法使用。");
 }
 
 function managementCommand(name: string, argument: string): OutboundMessage | null {
@@ -482,8 +475,7 @@ async function commandReply(env: TelegramEnv, updateId: number, text: string): P
     case "watchlist":
     case "history":
     case "deals": {
-      const answer = await queryReply(env, updateId, command);
-      return outbound(answer);
+      return queryReply(env, updateId, command);
     }
     case "add":
     case "remove":
@@ -519,9 +511,13 @@ async function finishUpdate(env: TelegramEnv, id: number, status: "sent" | "fail
   ).bind(status, new Date().toISOString(), id).run();
 }
 
-export async function sendTelegramMessage({ chatId, text, botToken, buttons }: SendMessageInput): Promise<void> {
-  if (!telegramHtmlSafe(text)) {
-    throw new Error("Telegram text is not safe HTML");
+export async function sendTelegramMessage({ chatId, text, botToken, buttons, markup }: SendMessageInput): Promise<void> {
+  if (markup) {
+    if (!telegramHtmlSafe(text)) {
+      throw new Error("Telegram text is not safe HTML");
+    }
+  } else if (!telegramPlainSafe(text)) {
+    throw new Error("Telegram text is not safe to send");
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 5000);
@@ -532,7 +528,7 @@ export async function sendTelegramMessage({ chatId, text, botToken, buttons }: S
       body: JSON.stringify({
         chat_id: chatId,
         text,
-        parse_mode: "HTML",
+        ...(markup ? { parse_mode: "HTML" } : {}),
         disable_web_page_preview: true,
         link_preview_options: { is_disabled: true },
         ...(buttons && buttons.length > 0
@@ -701,6 +697,7 @@ export async function handleTelegramWebhook(
       chatId: env.TELEGRAM_OWNER_CHAT_ID,
       botToken: env.TELEGRAM_BOT_TOKEN,
       text: outgoing.text,
+      markup: outgoing.markup,
       ...(outgoing.buttons ? { buttons: outgoing.buttons } : {}),
     });
     status = "sent";

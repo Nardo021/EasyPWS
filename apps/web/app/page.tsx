@@ -13,6 +13,12 @@ import {
 } from "../lib/api";
 import { PriceChart } from "../components/PriceChart";
 
+function titled(name: string, brand?: string, size?: string): string {
+  const lower = name.toLocaleLowerCase();
+  const extra = (value?: string) => (value && !lower.includes(value.toLocaleLowerCase()) ? value : "");
+  return [extra(brand), name, extra(size)].filter((part) => part.length > 0).join(" ");
+}
+
 function recordedAt(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
@@ -20,6 +26,7 @@ function recordedAt(iso: string): string {
   }
   const parts = new Intl.DateTimeFormat("en-AU", {
     timeZone: "Australia/Sydney",
+    year: "numeric",
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -27,7 +34,26 @@ function recordedAt(iso: string): string {
     hourCycle: "h23",
   }).formatToParts(date);
   const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${pick("month")}月${pick("day")}日 ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
+  const nowYear = new Intl.DateTimeFormat("en-AU", {
+    timeZone: "Australia/Sydney",
+    year: "numeric",
+  }).format(new Date());
+  const month = String(Number(pick("month")));
+  const day = String(Number(pick("day")));
+  const dateText = pick("year") === nowYear
+    ? `${month}月${day}日`
+    : `${pick("year")}年${month}月${day}日`;
+  return `${dateText} ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
+}
+
+function uncertainResult(err: unknown): boolean {
+  if (!(err instanceof Error)) {
+    return true;
+  }
+  return err instanceof TypeError
+    || err instanceof SyntaxError
+    || err.message === "服务没有返回结果。"
+    || err.message.startsWith("HTTP ");
 }
 
 export default function HomePage() {
@@ -52,6 +78,7 @@ export default function HomePage() {
   const [alertsReady, setAlertsReady] = useState(false);
   const [alertAck, setAlertAck] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<WatchlistItem | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const selectedItem = useMemo(
     () => items.find((i) => i.listingId === selected) ?? null,
@@ -228,7 +255,7 @@ export default function HomePage() {
       {localMode && alertsReady ? (
         <section className="panel">
           <h2 className="section-title">提醒</h2>
-          <p className="meta">关闭时不发送。开启后，只把之后的降价发到 Telegram。已发出的不能撤回，关闭期间的降价也不会补发。</p>
+          <p className="meta">关闭后，尚未领取的提醒会停掉。已经领取的仍可能发出。已发出的不能撤回。开启后只发送之后的降价，不补发。</p>
           <p className="meta">当前：{alertsEnabled ? "已开启" : "已关闭"}</p>
           {alertsEnabled ? null : (
             <label className="meta" style={{ display: "flex", gap: "0.5rem", alignItems: "flex-start" }}>
@@ -319,7 +346,7 @@ export default function HomePage() {
               <div key={r.retailerProductId} className="search-item">
                 <div>
                   <strong>
-                    {[r.brand, r.name, r.size].filter(Boolean).join(" ")}
+                    {titled(r.name, r.brand, r.size)}
                   </strong>
                   <div className="price-line">
                     <span className="price">
@@ -418,7 +445,7 @@ export default function HomePage() {
                     className="text"
                     onClick={() => setSelected(item.listingId)}
                   >
-                    {item.productName}
+                    {titled(item.productName, item.brand, item.size)}
                   </button>
                 </h3>
                 <p className="price-line">
@@ -464,8 +491,14 @@ export default function HomePage() {
                       }
                       startTransition(async () => {
                         setError(null);
-                        await easypwsApi.setTarget(item.watchlistItemId, value);
-                        refreshList();
+                        try {
+                          await easypwsApi.setTarget(item.watchlistItemId, value);
+                          refreshList();
+                        } catch (err) {
+                          setError(uncertainResult(err)
+                            ? "设置结果不确定。请先查看收藏，不要重复设置。"
+                            : err instanceof Error ? err.message : "设置没有完成。");
+                        }
                       });
                     }}
                   >
@@ -500,13 +533,20 @@ export default function HomePage() {
                     className="secondary"
                     onClick={() =>
                       startTransition(async () => {
-                        await easypwsApi.setStatus(
-                          item.watchlistItemId,
-                          item.monitoringStatus === "active"
-                            ? "paused"
-                            : "active",
-                        );
-                        refreshList();
+                        setError(null);
+                        try {
+                          await easypwsApi.setStatus(
+                            item.watchlistItemId,
+                            item.monitoringStatus === "active"
+                              ? "paused"
+                              : "active",
+                          );
+                          refreshList();
+                        } catch (err) {
+                          setError(uncertainResult(err)
+                            ? "状态结果不确定。请先查看收藏，不要重复操作。"
+                            : err instanceof Error ? err.message : "状态没有更新。");
+                        }
                       })
                     }
                   >
@@ -515,7 +555,10 @@ export default function HomePage() {
                   <button
                     type="button"
                     className="danger"
-                    onClick={() => setPendingDelete(item)}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setPendingDelete(item);
+                    }}
                   >
                     删除
                   </button>
@@ -527,7 +570,7 @@ export default function HomePage() {
 
       {selectedItem ? (
         <section className="panel">
-          <h2 className="section-title">{selectedItem.productName}</h2>
+          <h2 className="section-title">{titled(selectedItem.productName, selectedItem.brand, selectedItem.size)}</h2>
           <p className="meta">价格记录。横轴是记录时间，不是价格源的新鲜度。</p>
           <PriceChart points={points} />
         </section>
@@ -535,23 +578,42 @@ export default function HomePage() {
 
       {pendingDelete ? (
         <section className="dialog" role="dialog" aria-labelledby="delete-title">
-          <h2 id="delete-title">删除 {pendingDelete.productName}</h2>
-          <p>会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。已发出的提醒不能撤回。</p>
+          <h2 id="delete-title">删除 {titled(pendingDelete.productName, pendingDelete.brand, pendingDelete.size)}</h2>
+          {pendingDelete.sku ? <p className="meta">SKU {pendingDelete.sku}</p> : null}
+          <p>会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。尚未领取的排队提醒会停掉。已经领取的仍可能发出，已发出的不能撤回。</p>
+          {deleteError ? <p className="error">{deleteError}</p> : null}
           <div className="dialog-actions">
-            <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>取消</button>
+            <button type="button" className="secondary" onClick={() => { setPendingDelete(null); setDeleteError(null); }}>取消</button>
             <button
               type="button"
               className="danger"
+              disabled={pending}
               onClick={() => {
                 const target = pendingDelete;
-                setPendingDelete(null);
                 startTransition(async () => {
-                  await easypwsApi.remove(target.watchlistItemId);
-                  if (selected === target.listingId) {
-                    setSelected(null);
-                    setPoints([]);
+                  setDeleteError(null);
+                  setInfo(null);
+                  try {
+                    await easypwsApi.remove(target.watchlistItemId);
+                    setPendingDelete(null);
+                    setInfo("已删除。");
+                    if (selected === target.listingId) {
+                      setSelected(null);
+                      setPoints([]);
+                    }
+                    refreshList();
+                  } catch (err) {
+                    setInfo(null);
+                    setDeleteError(uncertainResult(err)
+                      ? "删除结果不确定。请先查看收藏，不要重复删除。"
+                      : err instanceof Error ? err.message : "删除没有完成。");
+                    try {
+                      const data = await easypwsApi.listWatchlist();
+                      applyItems(data.items);
+                    } catch {
+                      // A failed read leaves the current list in place. The delete is not retried.
+                    }
                   }
-                  refreshList();
                 });
               }}
             >

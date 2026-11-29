@@ -188,6 +188,12 @@ test("previews, cancellation and guarded mutations do not call the provider", { 
     assert.equal(existing.token, undefined);
     const removal = await prepareManagement(env, { operation: "remove", argument: "1251527" }, NOW);
     assert.match(removal.text, /价格历史/);
+    assert.match(removal.text, /Stored Milk/);
+    assert.match(removal.text, /SKU 1251527/);
+    assert.match(removal.text, /已经领取的仍可能发出/);
+    assert.equal(removal.text.includes("<b>"), false);
+    assert.equal(removal.format, "telegram-html-v1");
+    assert.match(removal.html ?? "", /Stored Milk/);
     assert.equal(removal.buttons?.[0]?.text, "取消");
     assert.equal(removal.buttons?.[1]?.text, "确认删除");
     assert.equal(fetched.calls(), 0);

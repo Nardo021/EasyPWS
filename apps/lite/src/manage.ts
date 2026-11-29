@@ -5,7 +5,7 @@ import { detailsReported, HttpError, omkarMode, sourceCopy, type Env } from "./c
 import { commitWatchedPrice } from "./commit.js";
 import { DB_NOW_SQL, dbNowPlus, managementFenceOpen, setAuthoritativeClock, type ManagementFence } from "./fence.js";
 import { monitorUsage, sydneyDay } from "./monitor.js";
-import { compactStamp, confirmationLabel, money } from "./present.js";
+import { balancedHtml, compactStamp, confirmationLabel, displayName, esc, money } from "./present.js";
 import {
   claimTelegramIdentity,
   reserveTelegramAttempt,
@@ -56,6 +56,8 @@ export interface ManagementButton {
 export interface ManagementReply {
   status: ManagementStatus;
   text: string;
+  format?: "telegram-html-v1";
+  html?: string;
   token?: string;
   buttons?: ManagementButton[];
 }
@@ -95,12 +97,29 @@ interface IntentRow {
 
 function reply(status: ManagementStatus, text: string, extra: Partial<ManagementReply> = {}): ManagementReply {
   const clean = clip(text);
-  return { status, text: clean, ...extra };
+  const html = extra.html;
+  const rest: Partial<ManagementReply> = { ...extra };
+  delete rest.html;
+  delete rest.format;
+  delete rest.text;
+  delete rest.status;
+  if (typeof html === "string" && balancedHtml(html, MAX_TEXT)) {
+    return { status, text: clean, format: "telegram-html-v1", html, ...rest };
+  }
+  return { status, text: clean, ...rest };
 }
 
 function clip(text: string): string {
   const trimmed = text.replace(/[^\S\n]+/g, " ").trim();
-  return trimmed.length <= MAX_TEXT ? trimmed : `${trimmed.slice(0, MAX_TEXT)}…`;
+  if (trimmed.length === 0) {
+    return "结果无法使用。";
+  }
+  if (trimmed.length <= MAX_TEXT) {
+    return trimmed;
+  }
+  const line = trimmed.slice(0, MAX_TEXT).lastIndexOf("\n");
+  const bounded = (line > 0 ? trimmed.slice(0, line) : "结果太长，无法完整显示。").trim();
+  return bounded.length > 0 ? bounded : "结果太长，无法完整显示。";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -250,10 +269,12 @@ async function insertIntent(
   return "ambiguous";
 }
 
-function previewReply(text: string, token: string, label: string): ManagementReply {
-  return reply("preview", `${text}\n\n确认码 ${token}\n5 分钟内 /confirm ${token} 或 /cancel ${token}`, {
+function previewReply(text: string, token: string, label: string, html?: string): ManagementReply {
+  const footer = `\n\n确认码 ${token}\n5 分钟内 /confirm ${token} 或 /cancel ${token}`;
+  return reply("preview", `${text}${footer}`, {
     token,
     buttons: buttonsFor(token, label),
+    ...(html ? { html: `${html}${footer}` } : {}),
   });
 }
 
@@ -264,6 +285,7 @@ async function openIntent(
   text: string,
   now: Date,
   testClock = false,
+  html?: string,
 ): Promise<ManagementReply> {
   await sweep(env, now, testClock);
   const token = newToken();
@@ -279,7 +301,7 @@ async function openIntent(
   return previewReply(text, token, confirmationLabel(payload.operation, {
     ...(payload.operation === "target" ? { target: payload.target } : {}),
     ...(payload.operation === "alerts" ? { enabled: payload.enabled } : {}),
-  }));
+  }), html);
 }
 
 function productSnapshot(operation: ProductPayload["operation"], sku: string, row: {
@@ -339,33 +361,71 @@ async function prepareProduct(
   const sameTarget = operation === "target" && row.target_price === payload.target;
   const samePause = operation === "pause" && row.monitoring_status === "paused";
   const sameResume = operation === "resume" && row.monitoring_status === "active";
-  const lines = previewLines(payload, row.monitoring_status, sameTarget || samePause || sameResume);
+  const lines = previewLines(payload, row.monitoring_status, sameTarget || samePause || sameResume, row.name);
   return openIntent(env, payload, {
     productId: row.id,
     revision: row.revision,
     epoch: null,
-  }, lines, now, testClock);
+  }, lines.plain, now, testClock, lines.html);
 }
 
-function previewLines(payload: ProductPayload, status: string, same: boolean): string {
+const UNCLAIMED = "尚未领取的排队提醒会停掉。已经领取的仍可能发出，已发出的不能撤回。";
+
+function shownName(name: string): string {
+  const clean = displayName(name).slice(0, 120);
+  return clean.length > 0 ? clean : "未命名商品";
+}
+
+function headed(title: string, lines: string[]): { plain: string; html: string } {
+  return {
+    plain: [title, ...lines].join("\n"),
+    html: [`<b>${esc(title)}</b>`, ...lines.map((line) => esc(line))].join("\n"),
+  };
+}
+
+function plainPair(text: string): { plain: string; html: string } {
+  return { plain: text, html: esc(text) };
+}
+
+function previewLines(
+  payload: ProductPayload,
+  status: string,
+  same: boolean,
+  name: string,
+): { plain: string; html: string } {
   const sku = `SKU ${payload.sku}`;
+  const label = shownName(name);
   switch (payload.operation) {
     case "remove":
-      return `<b>删除收藏</b>\n${sku}\n会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。已发出的提醒不能撤回。`;
+      return headed("删除收藏", [
+        label,
+        sku,
+        "会删除价格历史和这个商品的提醒事件。价格变化记录仍保留。",
+        UNCLAIMED,
+      ]);
     case "target":
       return same
-        ? `目标价已经是 ${payload.target === null ? "未设置" : money(payload.target)}。`
-        : `<b>${payload.target === null ? "清除目标价" : "设置目标价"}</b>\n${sku}\n${payload.target === null ? "清除目标价。" : `目标价 ${money(payload.target)}。`}`;
+        ? plainPair(`目标价已经是 ${payload.target === null ? "未设置" : money(payload.target)}。`)
+        : headed(payload.target === null ? "清除目标价" : "设置目标价", [
+          label,
+          sku,
+          payload.target === null ? "清除目标价。" : `目标价 ${money(payload.target)}。`,
+        ]);
     case "pause":
       return same
-        ? "这个商品已经暂停。"
-        : `<b>暂停监控</b>\n${sku}\n暂停后，排队中的提醒会被停掉。`;
+        ? plainPair("这个商品已经暂停。")
+        : headed("暂停监控", [label, sku, UNCLAIMED]);
     case "resume":
       return same
-        ? "这个商品已经在监控。"
-        : `<b>恢复监控</b>\n${sku}\n恢复后不会自动刷新。`;
+        ? plainPair("这个商品已经在监控。")
+        : headed("恢复监控", [label, sku, "恢复后不会自动刷新。"]);
     case "refresh":
-      return `<b>刷新价格</b>\n${sku}\n当前是${status === "active" ? "监控中" : status}。确认后查询一次，并计入今日次数，失败不退回。真实降价会排队稍后发送，不会立刻发测试提醒。已发出的提醒不能撤回。`;
+      return headed("刷新价格", [
+        label,
+        sku,
+        `当前是${status === "active" ? "监控中" : status}。确认后查询一次，并计入今日次数，失败不退回。真实降价会排队稍后发送，不会立刻发测试提醒。`,
+        "已发出的提醒不能撤回。",
+      ]);
     default: {
       const unreachable: never = payload.operation;
       return unreachable;
@@ -382,11 +442,15 @@ async function prepareAdd(env: Env, argument: string, now: Date, testClock = fal
   if (existing) {
     return reply("conflict", `SKU ${sku} 已在收藏中。没有更新它。`);
   }
+  const preview = headed("加入收藏", [
+    `SKU ${sku}`,
+    "确认后查询一次，并计入今日次数，失败不退回。如果这时已经在收藏中，不会覆盖。初次加入不会发提醒。",
+  ]);
   return openIntent(env, { operation: "add", sku }, {
     productId: null,
     revision: null,
     epoch: null,
-  }, `<b>加入收藏</b>\nSKU ${sku}\n确认后查询一次，并计入今日次数，失败不退回。如果这时已经在收藏中，不会覆盖。初次加入不会发提醒。`, now, testClock);
+  }, preview.plain, now, testClock, preview.html);
 }
 
 async function prepareAlerts(env: Env, argument: string, now: Date, testClock = false): Promise<ManagementReply> {
@@ -401,18 +465,18 @@ async function prepareAlerts(env: Env, argument: string, now: Date, testClock = 
   }
   const enabled = argument === "on";
   const same = (row.enabled === 1) === enabled;
-  const text = enabled
+  const preview = enabled
     ? (same
-      ? "提醒已经开启。不会补发旧提醒。"
-      : "<b>开启提醒</b>\n只发送之后的降价，不补发，也不发测试提醒。")
+      ? plainPair("提醒已经开启。不会补发旧提醒。")
+      : headed("开启提醒", ["只发送之后的降价，不补发，也不发测试提醒。"]))
     : (same
-      ? "提醒已经关闭。"
-      : "<b>关闭提醒</b>\n尚未发出的排队提醒会被停掉。已发出的提醒不能撤回。");
+      ? plainPair("提醒已经关闭。")
+      : headed("关闭提醒", [UNCLAIMED]));
   return openIntent(env, { operation: "alerts", enabled, epoch: row.epoch }, {
     productId: null,
     revision: null,
     epoch: row.epoch,
-  }, text, now, testClock);
+  }, preview.plain, now, testClock, preview.html);
 }
 
 export async function prepareManagement(env: Env, input: unknown, now?: Date): Promise<ManagementReply> {
@@ -891,7 +955,7 @@ async function confirmStored(
     }
     const closed = await finishIntent(env, tokenDigest, "confirmed", "removed", claimAt);
     return closed === "done"
-      ? reply("ok", "已删除。价格历史和这个商品的提醒事件已删除。价格变化记录仍保留。已发出的提醒不能撤回。")
+      ? reply("ok", "已删除。价格历史和这个商品的提醒事件已删除。价格变化记录仍保留。尚未领取的排队提醒已停掉。已经领取的仍可能发出，已发出的不能撤回。")
       : unknownReply();
   }
   if (payload.operation === "target") {
@@ -907,7 +971,7 @@ async function confirmStored(
       fence,
     );
     return storedResult(env, tokenDigest, updated, claimAt, payload.operation === "pause"
-      ? "已暂停。排队中的提醒已停掉。"
+      ? "已暂停。尚未领取的排队提醒已停掉。已经领取的仍可能发出，已发出的不能撤回。"
       : "已恢复监控。没有自动刷新。");
   }
   const unreachable: never = payload.operation;
@@ -953,7 +1017,7 @@ async function confirmAlerts(env: Env, payload: AlertPayload, tokenDigest: strin
     const closed = await finishIntent(env, tokenDigest, "confirmed", updated, now);
     const text = updated === "unchanged"
       ? "提醒状态没有变化。没有补发旧提醒。"
-      : (payload.enabled ? "已开启。只发送之后的降价。" : "已关闭。排队中的提醒已停掉。已发出的不能撤回。");
+      : (payload.enabled ? "已开启。只发送之后的降价。" : "已关闭。尚未领取的排队提醒已停掉。已经领取的仍可能发出，已发出的不能撤回。");
     return closed === "done" ? reply("ok", text) : unknownReply();
   }
   await finishIntent(env, tokenDigest, updated === "conflict" ? "conflict" : "unknown", updated, now);

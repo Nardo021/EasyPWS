@@ -11,6 +11,7 @@ function recordedAt(iso: string): string {
   }
   const parts = new Intl.DateTimeFormat("en-AU", {
     timeZone: "Australia/Sydney",
+    year: "numeric",
     month: "numeric",
     day: "numeric",
     hour: "2-digit",
@@ -18,7 +19,16 @@ function recordedAt(iso: string): string {
     hourCycle: "h23",
   }).formatToParts(date);
   const pick = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value ?? "";
-  return `${pick("month")}月${pick("day")}日 ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
+  const nowYear = new Intl.DateTimeFormat("en-AU", {
+    timeZone: "Australia/Sydney",
+    year: "numeric",
+  }).format(new Date());
+  const month = String(Number(pick("month")));
+  const day = String(Number(pick("day")));
+  const dateText = pick("year") === nowYear
+    ? `${month}月${day}日`
+    : `${pick("year")}年${month}月${day}日`;
+  return `${dateText} ${pick("hour").padStart(2, "0")}:${pick("minute").padStart(2, "0")}`;
 }
 
 export function PriceChart({ points }: { points: PricePoint[] }) {

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { SOURCE_CURRENT_WINDOW_MS } from "@easypws/adapters";
 import type { Env } from "./catalogue.js";
 import { sydneyDay } from "./monitor.js";
+import { balancedHtml } from "./present.js";
 import { runPriceQuery, TELEGRAM_QUERY_BUDGET } from "./query.js";
 
 const require = createRequire(import.meta.url);
@@ -181,6 +182,10 @@ test("telegram quota, cache, replay and stored reads use a real local D1", { tim
     assert.match(first.text, /不是 Coles 官方核验价/);
     assert.match(first.text, /1251527/);
     assert.match(first.text, /https:\/\/www\.coles\.com\.au\/product\/1251527/);
+    assert.match(first.text, /Coles Test Milk 3L/);
+    assert.equal(first.format, "telegram-html-v1");
+    assert.match(first.html ?? "", /<b>Coles Test Milk 3L<\/b>/);
+    assert.equal(first.text.includes("<b>"), false);
     assert.equal(fetchMock.calls(), 1);
 
     const cacheHitKey = await key("milk-2");
@@ -1064,5 +1069,42 @@ test("both private RPC directions work across two local workers", { timeout: 180
     globalThis.fetch = original;
     await server.close().catch(() => undefined);
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a full stored list of escape-heavy names stays balanced and within 3500", { timeout: 120000 }, async () => {
+  const local = await localD1("bounded");
+  try {
+    const now = new Date("2026-11-27T12:30:00.000Z");
+    for (let index = 0; index < 8; index += 1) {
+      await local.db.prepare(
+        `INSERT INTO watched_products (
+          id, retailer_product_id, store_id, name, product_url, current_price, regular_price,
+          promotion_type, promotion_kind, in_stock, availability_known, source_label, price_note,
+          retrieved_at, monitoring_status, notification_eligible, created_at
+        ) VALUES (?, ?, '4166', ?, ?, 1, 2, 'special', 'percent_off', 1, 1, 'Omkar Hosted API',
+          'API 报告价，不是 Coles 官方核验价。', ?, 'active', 0, ?)`,
+      ).bind(
+        `bound-${index}`,
+        String(810000 + index),
+        `${"&".repeat(120)}<b>`,
+        `https://www.coles.com.au/product/${810000 + index}`,
+        now.toISOString(),
+        now.toISOString(),
+      ).run();
+    }
+    const listed = await runPriceQuery(envOf(local.db), { operation: "watchlist" }, now);
+    assert.equal(listed.status, "ok");
+    assert.equal(listed.format, "telegram-html-v1");
+    assert.ok((listed.text ?? "").length <= 3500);
+    assert.ok((listed.html ?? "").length <= 3500);
+    assert.equal(balancedHtml(listed.html ?? ""), true);
+    assert.match(listed.text, /还有 \d+ 件未显示/);
+    assert.equal(listed.text.includes("<"), false);
+    assert.match(listed.html ?? "", /&amp;/);
+    assert.equal((listed.html ?? "").includes("&amp;amp;"), false);
+    assert.equal(await count(local.db, "SELECT COUNT(*) AS n FROM provider_calls"), 0);
+  } finally {
+    await local.dispose();
   }
 });
