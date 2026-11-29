@@ -45,7 +45,7 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
       throw new Error(json.message || "服务没有返回结果。");
     } catch (err) {
       if (err instanceof SyntaxError) {
-        throw new Error("服务没有返回结果。");
+        throw new Error("服务没有返回结果。", { cause: err });
       }
       if (err instanceof Error && err.message !== text) {
         throw err;
