@@ -6,6 +6,8 @@ import {
   easypwsApi,
   failureKind,
   getStoredToken,
+  historyFailureNote,
+  initialFailure,
   maskToken,
   setStoredToken,
   type PricePoint,
@@ -85,7 +87,7 @@ export default function HomePage() {
   const [pendingDelete, setPendingDelete] = useState<WatchlistItem | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletePhase, setDeletePhase] = useState<DeletePhase>("idle");
-  const [connection, setConnection] = useState<"network" | "auth" | null>(null);
+  const [connection, setConnection] = useState<{ kind: "network" | "auth"; message: string } | null>(null);
   const [historyNote, setHistoryNote] = useState<string | null>(null);
   const deletionRef = useRef(createDeletionBook());
   const pendingDeleteId = useRef<string | null>(null);
@@ -93,9 +95,9 @@ export default function HomePage() {
   selectedRef.current = selected;
 
   function note(err: unknown) {
-    const kind = failureKind(err);
-    if (kind === "network" || kind === "auth") {
-      setConnection(kind);
+    const shown = initialFailure(err);
+    if (shown.kind === "network" || shown.kind === "auth") {
+      setConnection(shown);
     }
   }
 
@@ -183,15 +185,12 @@ export default function HomePage() {
         if (cancelled) {
           return;
         }
-        const kind = failureKind(err);
-        if (kind === "network" || kind === "auth") {
-          setConnection(kind);
+        const shown = initialFailure(err);
+        if (shown.kind === "http") {
+          setError(shown.message);
           return;
         }
-        if (!existing) {
-          return;
-        }
-        setError(err instanceof Error ? err.message : String(err));
+        setConnection(shown);
       }
     })();
     return () => {
@@ -210,13 +209,8 @@ export default function HomePage() {
         setPoints(hist.points);
       } catch (err) {
         setPoints([]);
-        const kind = failureKind(err);
-        if (kind === "network" || kind === "auth") {
-          setConnection(kind);
-        }
-        setHistoryNote(kind === "auth"
-          ? "价格记录没有载入。登录已失效，不会自动重试。"
-          : "价格记录没有载入。不会自动重试。");
+        note(err);
+        setHistoryNote(historyFailureNote(err));
       }
     });
   }, [selected]);
@@ -228,15 +222,15 @@ export default function HomePage() {
         <p className="tagline">看价格、优惠和历史。</p>
       </header>
 
-      {connection === "network" ? (
+      {connection?.kind === "network" ? (
         <div className="row">
-          <p className="error">网络没有连上。可以重新加载。不会自动重试。</p>
+          <p className="error">{connection.message}</p>
           <button type="button" className="secondary" onClick={() => window.location.reload()}>重新加载</button>
         </div>
       ) : null}
-      {connection === "auth" ? (
+      {connection?.kind === "auth" ? (
         <div className="row">
-          <p className="error">登录已失效。可以重新登录。不会自动重试。</p>
+          <p className="error">{connection.message}</p>
           <button type="button" className="secondary" onClick={() => window.location.assign(`${window.location.origin}/`)}>重新登录</button>
         </div>
       ) : null}
@@ -673,11 +667,11 @@ export default function HomePage() {
                 setInfo(null);
                 void started.result.then((result) => {
                   const open = pendingDeleteId.current === itemId;
-                  if ("status" in result && result.status === 401) {
-                    setConnection("auth");
+                  if (("status" in result && (result.status === 401 || result.status === 403)) || ("auth" in result && result.auth === true)) {
+                    setConnection({ kind: "auth", message: "登录已失效。可以重新登录。不会自动重试。" });
                   }
                   if (result.outcome === "locked" && result.status === null) {
-                    setConnection("network");
+                    setConnection({ kind: "network", message: "网络没有连上。可以重新加载。不会自动重试。" });
                   }
                   switch (result.outcome) {
                     case "ignored":

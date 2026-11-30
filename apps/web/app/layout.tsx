@@ -6,7 +6,6 @@ export const metadata: Metadata = {
   title: "EasyPWS",
   description: "看价格、优惠和历史",
   applicationName: "EasyPWS",
-  manifest: "/manifest.webmanifest",
   appleWebApp: {
     capable: true,
     title: "EasyPWS",
@@ -32,6 +31,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="zh-CN">
       <head>
+        <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         <meta name="apple-mobile-web-app-capable" content="yes" />
       </head>
       <body>{children}</body>

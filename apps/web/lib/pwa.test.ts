@@ -57,7 +57,9 @@ test("the installable manifest and icons are static files", () => {
   assert.match(headers, /image\/png/);
   const layout = readFileSync(resolve(webRoot, "app", "layout.tsx"), "utf8");
   const css = readFileSync(resolve(webRoot, "app", "globals.css"), "utf8");
-  assert.match(layout, /manifest: "\/manifest\.webmanifest"/);
+  assert.equal(layout.includes('manifest: "/manifest.webmanifest"'), false);
+  assert.equal(layout.match(/rel="manifest"/g)?.length, 1);
+  assert.match(layout, /crossOrigin="use-credentials"/);
   assert.match(layout, /viewportFit: "cover"/);
   assert.match(css, /safe-area-inset-top/);
   const sources = [
@@ -68,16 +70,34 @@ test("the installable manifest and icons are static files", () => {
   assert.equal(sources.includes("serviceWorker"), false);
   assert.equal(sources.includes("caches."), false);
   assert.equal(readdirSync(resolve(webRoot, "public")).some((name) => name.includes("worker")), false);
+  const worker = readFileSync(resolve(webRoot, "../lite/src/index.ts"), "utf8");
+  const gate = worker.indexOf("requireOwner");
+  const assets = worker.indexOf("env.ASSETS.fetch");
+  assert.ok(gate > 0 && assets > gate);
 });
 
-test("the static export keeps the manifest and icon bytes", () => {
+function manifestLinks(html: string): string[] {
+  return [...html.matchAll(/<link\b[^>]*>/gi)]
+    .map((match) => match[0])
+    .filter((tag) => /\brel="manifest"/i.test(tag));
+}
+
+test("the static export keeps one credentialed manifest", (t) => {
   const exported = resolve(webRoot, "out");
-  if (!existsSync(resolve(exported, "manifest.webmanifest"))) {
+  const htmlPath = resolve(exported, "index.html");
+  const required = process.env["EASYPWS_REQUIRE_EXPORT"] === "1";
+  if (!required && !existsSync(htmlPath)) {
+    t.skip("fresh source has no static export");
     return;
   }
+  assert.equal(existsSync(htmlPath), true);
   assertManifest(exported);
   const source = readFileSync(resolve(webRoot, "public", "manifest.webmanifest"));
   const built = readFileSync(resolve(exported, "manifest.webmanifest"));
   assert.equal(built.equals(source), true);
+  assert.equal(readFileSync(resolve(exported, "_headers"), "utf8"), readFileSync(resolve(webRoot, "public", "_headers"), "utf8"));
+  const links = manifestLinks(readFileSync(htmlPath, "utf8"));
+  assert.equal(links.length, 1);
+  assert.match(links[0] ?? "", /crossorigin="use-credentials"/i);
   assert.equal(existsSync(resolve(exported, "sw.js")), false);
 });
