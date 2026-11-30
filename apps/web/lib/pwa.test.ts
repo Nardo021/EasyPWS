@@ -82,11 +82,25 @@ function manifestLinks(html: string): string[] {
     .filter((tag) => /\brel="manifest"/i.test(tag));
 }
 
+const dryRunAssetPlaceholder = "<!doctype html><title>easypws-dry-run</title>\n";
+
+function isDryRunAssetPlaceholder(html: string): boolean {
+  return html === dryRunAssetPlaceholder;
+}
+
+test("the wrangler dry-run asset placeholder is not a static export", () => {
+  const source = readFileSync(resolve(webRoot, "../lite/src/rpc.integration.test.ts"), "utf8");
+  assert.match(source, /<!doctype html><title>easypws-dry-run<\/title>\\n/);
+  assert.equal(isDryRunAssetPlaceholder(dryRunAssetPlaceholder), true);
+  assert.equal(isDryRunAssetPlaceholder(`${dryRunAssetPlaceholder}<link rel="manifest">`), false);
+});
+
 test("the static export keeps one credentialed manifest", (t) => {
   const exported = resolve(webRoot, "out");
   const htmlPath = resolve(exported, "index.html");
   const required = process.env["EASYPWS_REQUIRE_EXPORT"] === "1";
-  if (!required && !existsSync(htmlPath)) {
+  const html = existsSync(htmlPath) ? readFileSync(htmlPath, "utf8") : "";
+  if (!required && (html === "" || isDryRunAssetPlaceholder(html))) {
     t.skip("fresh source has no static export");
     return;
   }
