@@ -19,6 +19,7 @@ html,
 body {
   margin: 0;
   min-height: 100%;
+  overflow-x: clip;
   color: var(--fg);
   font-family: var(--font-body);
   background:
@@ -34,7 +35,12 @@ a {
 main {
   max-width: 1100px;
   margin: 0 auto;
-  padding: 2rem 1.25rem 4rem;
+  min-width: 0;
+  padding:
+    calc(2rem + env(safe-area-inset-top, 0px))
+    calc(1.25rem + env(safe-area-inset-right, 0px))
+    calc(4rem + env(safe-area-inset-bottom, 0px))
+    calc(1.25rem + env(safe-area-inset-left, 0px));
 }
 
 .brand {
@@ -62,8 +68,11 @@ button {
 }
 
 input {
-  flex: 1;
-  min-width: 220px;
+  flex: 1 1 12rem;
+  width: auto;
+  min-width: min(100%, 12rem);
+  max-width: 100%;
+  min-height: 44px;
   background: rgba(0, 0, 0, 0.25);
   border: 1px solid var(--line);
   color: var(--fg);
@@ -85,9 +94,11 @@ button {
   color: #062016;
   border: 0;
   border-radius: 10px;
+  min-height: 44px;
   padding: 0.75rem 1rem;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 button.secondary {
@@ -152,7 +163,8 @@ button.text {
   background: transparent;
   color: inherit;
   border: 0;
-  padding: 0;
+  width: 100%;
+  padding: 0.35rem 0;
   font-weight: 650;
   text-align: left;
 }
@@ -169,10 +181,12 @@ button.text {
 
 .dialog {
   margin-top: 1rem;
+  max-width: 100%;
   padding: 1rem;
   border: 1px solid rgba(255, 123, 114, 0.45);
   border-radius: 14px;
   background: rgba(40, 16, 16, 0.55);
+  overflow-wrap: anywhere;
 }
 
 .dialog h2 {
@@ -189,6 +203,7 @@ button.text {
 .item h3 {
   margin: 0 0 0.35rem;
   font-size: 1.05rem;
+  overflow-wrap: anywhere;
 }
 
 .meta {
@@ -225,21 +240,35 @@ button.text {
 .search-item {
   display: flex;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 0.75rem;
   align-items: center;
+  min-width: 0;
   padding: 0.65rem 0;
   border-bottom: 1px solid var(--line);
 }
 
+.search-item > div,
+.item > div,
+a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .chart {
   width: 100%;
+  max-width: 100%;
   height: 280px;
   margin-top: 0.75rem;
 }
 
 @media (max-width: 720px) {
   main {
-    padding: 1.25rem 1rem 3rem;
+    padding:
+      calc(1.25rem + env(safe-area-inset-top, 0px))
+      calc(1rem + env(safe-area-inset-right, 0px))
+      calc(3rem + env(safe-area-inset-bottom, 0px))
+      calc(1rem + env(safe-area-inset-left, 0px));
   }
   .actions,
   .dialog-actions,

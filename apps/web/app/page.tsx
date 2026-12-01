@@ -4,7 +4,10 @@ import { useEffect, useMemo, useRef, useState, useTransition } from "react";
 import {
   clearStoredToken,
   easypwsApi,
+  failureKind,
   getStoredToken,
+  historyFailureNote,
+  initialFailure,
   maskToken,
   setStoredToken,
   type PricePoint,
@@ -48,6 +51,9 @@ function recordedAt(iso: string): string {
 }
 
 function uncertainResult(err: unknown): boolean {
+  if (failureKind(err) === "network") {
+    return true;
+  }
   if (!(err instanceof Error)) {
     return true;
   }
@@ -81,10 +87,19 @@ export default function HomePage() {
   const [pendingDelete, setPendingDelete] = useState<WatchlistItem | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deletePhase, setDeletePhase] = useState<DeletePhase>("idle");
+  const [connection, setConnection] = useState<{ kind: "network" | "auth"; message: string } | null>(null);
+  const [historyNote, setHistoryNote] = useState<string | null>(null);
   const deletionRef = useRef(createDeletionBook());
   const pendingDeleteId = useRef<string | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selected;
+
+  function note(err: unknown) {
+    const shown = initialFailure(err);
+    if (shown.kind === "network" || shown.kind === "auth") {
+      setConnection(shown);
+    }
+  }
 
   const selectedItem = useMemo(
     () => items.find((i) => i.listingId === selected) ?? null,
@@ -119,6 +134,7 @@ export default function HomePage() {
           setInfo(`已登录 ${me.email}`);
         }
       } catch (err) {
+        note(err);
         setError(err instanceof Error ? err.message : String(err));
       }
     });
@@ -136,6 +152,7 @@ export default function HomePage() {
           return;
         }
         if (me.mode === "local" || me.mode === "private") {
+          setConnection(null);
           setLocalMode(true);
           setBanner(me.storeName ?? null);
           if (me.mode === "private") {
@@ -165,12 +182,15 @@ export default function HomePage() {
           setInfo(`已登录 ${me.email}`);
         }
       } catch (err) {
-        if (cancelled || !existing) {
+        if (cancelled) {
           return;
         }
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
+        const shown = initialFailure(err);
+        if (shown.kind === "http") {
+          setError(shown.message);
+          return;
         }
+        setConnection(shown);
       }
     })();
     return () => {
@@ -183,11 +203,14 @@ export default function HomePage() {
       return;
     }
     startTransition(async () => {
+      setHistoryNote(null);
       try {
         const hist = await easypwsApi.history(selected);
         setPoints(hist.points);
-      } catch {
+      } catch (err) {
         setPoints([]);
+        note(err);
+        setHistoryNote(historyFailureNote(err));
       }
     });
   }, [selected]);
@@ -199,6 +222,18 @@ export default function HomePage() {
         <p className="tagline">看价格、优惠和历史。</p>
       </header>
 
+      {connection?.kind === "network" ? (
+        <div className="row">
+          <p className="error">{connection.message}</p>
+          <button type="button" className="secondary" onClick={() => window.location.reload()}>重新加载</button>
+        </div>
+      ) : null}
+      {connection?.kind === "auth" ? (
+        <div className="row">
+          <p className="error">{connection.message}</p>
+          <button type="button" className="secondary" onClick={() => window.location.assign(`${window.location.origin}/`)}>重新登录</button>
+        </div>
+      ) : null}
       {banner ? <p className="meta">{banner}</p> : null}
       {pending ? <p className="meta">正在处理…</p> : null}
       {localMode ? null : (
@@ -288,6 +323,7 @@ export default function HomePage() {
                       setAlertsEnabled(next.enabled);
                       setAlertAck(false);
                     } catch (err) {
+                      note(err);
                       setError(err instanceof Error ? err.message : String(err));
                     }
                   });
@@ -306,6 +342,7 @@ export default function HomePage() {
                       const next = await easypwsApi.setTelegramAlerts(true, true);
                       setAlertsEnabled(next.enabled);
                     } catch (err) {
+                      note(err);
                       setError(err instanceof Error ? err.message : String(err));
                     }
                   });
@@ -338,6 +375,7 @@ export default function HomePage() {
                   setSearchResults(data.items);
                 } catch (err) {
                   setSearchResults([]);
+                  note(err);
                   setError(err instanceof Error ? err.message : String(err));
                 }
               });
@@ -376,6 +414,7 @@ export default function HomePage() {
                         refreshList();
                         setInfo(`已加入监控：${r.name}`);
                       } catch (err) {
+                        note(err);
                         setError(
                           err instanceof Error ? err.message : String(err),
                         );
@@ -422,6 +461,7 @@ export default function HomePage() {
                   setUrl("");
                   refreshList();
                 } catch (err) {
+                  note(err);
                   setError(err instanceof Error ? err.message : String(err));
                 }
               });
@@ -501,6 +541,7 @@ export default function HomePage() {
                           await easypwsApi.setTarget(item.watchlistItemId, value);
                           refreshList();
                         } catch (err) {
+                          note(err);
                           setError(uncertainResult(err)
                             ? "设置结果不确定。请先查看收藏，不要重复设置。"
                             : err instanceof Error ? err.message : "设置没有完成。");
@@ -525,6 +566,7 @@ export default function HomePage() {
                           applyItems(data.items);
                           setInfo(localMode ? "已刷新报告价" : "已排队刷新");
                         } catch (err) {
+                          note(err);
                           setError(
                             err instanceof Error ? err.message : String(err),
                           );
@@ -549,6 +591,7 @@ export default function HomePage() {
                           );
                           refreshList();
                         } catch (err) {
+                          note(err);
                           setError(uncertainResult(err)
                             ? "状态结果不确定。请先查看收藏，不要重复操作。"
                             : err instanceof Error ? err.message : "状态没有更新。");
@@ -581,7 +624,7 @@ export default function HomePage() {
         <section className="panel">
           <h2 className="section-title">{titled(selectedItem.productName, selectedItem.brand, selectedItem.size)}</h2>
           <p className="meta">价格记录。横轴是记录时间，不是价格源的新鲜度。</p>
-          <PriceChart points={points} />
+          {historyNote ? <p className="meta">{historyNote}</p> : <PriceChart points={points} />}
         </section>
       ) : null}
 
@@ -624,6 +667,12 @@ export default function HomePage() {
                 setInfo(null);
                 void started.result.then((result) => {
                   const open = pendingDeleteId.current === itemId;
+                  if (("status" in result && (result.status === 401 || result.status === 403)) || ("auth" in result && result.auth === true)) {
+                    setConnection({ kind: "auth", message: "登录已失效。可以重新登录。不会自动重试。" });
+                  }
+                  if (result.outcome === "locked" && result.status === null) {
+                    setConnection({ kind: "network", message: "网络没有连上。可以重新加载。不会自动重试。" });
+                  }
                   switch (result.outcome) {
                     case "ignored":
                       return;

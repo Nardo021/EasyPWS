@@ -1,7 +1,7 @@
 export type RemovalVerdict =
   | { kind: "deleted" }
   | { kind: "definite"; status: number; message: string }
-  | { kind: "ambiguous"; status: number | null };
+  | { kind: "ambiguous"; status: number | null; auth?: true };
 
 export type DeletePhase = "idle" | "inflight" | "locked" | "absent" | "present";
 
@@ -23,9 +23,9 @@ export interface DeletionBook {
 export type DeleteResult<T extends { watchlistItemId: string }> =
   | { outcome: "deleted"; message: string }
   | { outcome: "definite"; status: number; message: string }
-  | { outcome: "absent"; message: string; items: T[] }
-  | { outcome: "present"; message: string; items: T[] }
-  | { outcome: "locked"; status: number | null; message: string }
+  | { outcome: "absent"; message: string; items: T[]; auth?: true }
+  | { outcome: "present"; message: string; items: T[]; auth?: true }
+  | { outcome: "locked"; status: number | null; message: string; auth?: true }
   | { outcome: "ignored"; message: string };
 
 export interface RemovalClient<T extends { watchlistItemId: string }> {
@@ -122,16 +122,22 @@ export async function finishDelete<T extends { watchlistItemId: string }>(
       } catch {
         const message = `${head}收藏没有核对上，请不要重复删除。`;
         book.locks[id] = { phase: "locked", message };
-        return { outcome: "locked", status: verdict.status, message };
+        return verdict.auth
+          ? { outcome: "locked", status: verdict.status, message, auth: true }
+          : { outcome: "locked", status: verdict.status, message };
       }
       if (!items.some((item) => item.watchlistItemId === id)) {
         const message = `${head}收藏里已经没有这件商品。`;
         book.locks[id] = { phase: "absent", message };
-        return { outcome: "absent", message, items };
+        return verdict.auth
+          ? { outcome: "absent", message, items, auth: true }
+          : { outcome: "absent", message, items };
       }
       const message = `${head}这件商品还在收藏里。需要重新确认后才会删除。`;
       book.locks[id] = { phase: "present", message };
-      return { outcome: "present", message, items };
+      return verdict.auth
+        ? { outcome: "present", message, items, auth: true }
+        : { outcome: "present", message, items };
     }
     default: {
       const unreachable: never = verdict;

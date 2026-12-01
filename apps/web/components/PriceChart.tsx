@@ -39,6 +39,7 @@ export function PriceChart({ points }: { points: PricePoint[] }) {
       return;
     }
     const chart = echarts.init(ref.current);
+    const narrow = () => (ref.current?.clientWidth ?? 0) < 360;
     chart.setOption({
       backgroundColor: "transparent",
       grid: { left: 40, right: 16, top: 24, bottom: 36 },
@@ -71,10 +72,19 @@ export function PriceChart({ points }: { points: PricePoint[] }) {
         },
       ],
     });
-    const onResize = () => chart.resize();
-    window.addEventListener("resize", onResize);
+    const fit = () => {
+      const compact = narrow();
+      chart.setOption({
+        grid: { left: compact ? 32 : 40, right: compact ? 8 : 16, top: 24, bottom: compact ? 48 : 36 },
+        xAxis: { axisLabel: { fontSize: compact ? 10 : 12, hideOverlap: true } },
+      });
+      chart.resize();
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(ref.current);
     return () => {
-      window.removeEventListener("resize", onResize);
+      observer.disconnect();
       chart.dispose();
     };
   }, [points]);

@@ -32,6 +32,8 @@ jobs:
       - run: pnpm build
       - run: pnpm typecheck
       - run: pnpm test
+        env:
+          EASYPWS_REQUIRE_EXPORT: "1"
       - run: pnpm lint
 
   fresh-source:
